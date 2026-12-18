@@ -1,0 +1,14 @@
+__pycache__/
+*.pyc
+*.db
+*.sqlite
+.env
+.env.*
+providers.json
+*key*
+*secret*
+*token*
+*.pem
+
+# the key-vault source module is source, not a key
+!agent_farm/keyvault.py

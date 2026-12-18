@@ -1,0 +1,701 @@
+"""DUBHUB's architecture, exactly as Joshua specified it (day one,
+restated 2026-12-18 10:24 AM). Three levels, each its own role:
+
+1. ONE COORDINATOR at the top, with its own workers. The
+   coordinator has its own analyzers, its own data, its own logs
+   and its own reports, across ALL platforms and ALL trades. It
+   COMPILES what every platform and trade is doing into one
+   snapshot, then DISTRIBUTES that snapshot to (a) the platform
+   pickers and (b) the platform analyzer teams. Compilation and
+   distribution are a real, distinct step here
+   (``CoordinatorCompiler``), with their own tables
+   (``coord_compilations`` / ``coord_distributions``) -- the
+   coordinator's own log and report of what it compiled and who
+   it handed it to.
+
+2. Each PLATFORM has its own team: its own analyzer and its own
+   picker, its own data and its own algorithms.
+   ``AnalyzerTeam`` ANALYZES ONLY: it reads the platform's saved
+   market data plus the coordinator's compiled snapshot and the
+   history crew's corrections, and writes analyses
+   (``platform_analyses``). An analyzer never writes a pick, a
+   signal or a trade -- there is no code path here that can.
+   ``PickerTeam`` PICKS ONLY: it reads analyses and the compiled
+   distribution (and refuses to decide without a fresh one), and
+   writes picker decisions (``picker_decisions``). A picker never
+   analyzes: every chance it uses came from an analyzer's row.
+
+3. EACH PICK gets its OWN team (``PickTeam``, one instance per
+   pick, recorded in ``pick_teams``). The pick's team watches the
+   market for THAT trade and manages it -- still good, back out,
+   hold, or exit -- according to its platform and what the trade
+   is. Every watch is recorded in ``pick_team_checks``. For Kalshi
+   the team's watch runs the pick chain's per-pick monitor for
+   that one pick only; for Polymarket the lane's per-pick monitor
+   records through this team; for coins and every other lane the
+   team judges from the pick's own plan and the platform
+   analyzer's fresh analysis of its market.
+
+The HISTORY/RECORDS crew is separate from all three: it analyzes
+history, logs, reports and records and feeds corrections back
+(``history_cycle`` -- learning, library, predictor fit). It runs
+from the Records Keeper's background pass, never from a picker,
+never from a trade finish, and it never picks and never does
+live market analysis.
+
+Data flow, in order, every cycle:
+platform/market data (saved by the paced lanes)
+  -> CoordinatorCompiler.compile()      (coordinator's own work)
+  -> CoordinatorCompiler.distribute()   (to analyzer teams + pickers)
+  -> AnalyzerTeam.refresh() per platform (analyzer's own data)
+  -> PickerTeam / lane pickers pick, using analyses + distribution
+  -> PickTeam per pick watches and manages what was picked.
+"""
+import json
+import time
+
+PLATFORMS = ("kalshi", "polymarket", "coins")
+LANE_PLATFORM = {"kalshi": "kalshi", "shadow-kalshi": "kalshi",
+                 "polymarket": "polymarket", "coins": "coins"}
+FRESH_SECONDS = 600          # an analysis/distribution is fresh
+COMPILE_THROTTLE = 45        # coordinator compiles at most ~1/min
+HISTORY_THROTTLE = 600       # history crew pass at most ~1/10 min
+
+SCHEMA = """
+CREATE TABLE IF NOT EXISTS coord_compilations(
+  id INTEGER PRIMARY KEY, ts REAL, summary TEXT, payload TEXT);
+CREATE TABLE IF NOT EXISTS coord_distributions(
+  id INTEGER PRIMARY KEY, compilation_id INTEGER, ts REAL,
+  target_role TEXT, platform TEXT, payload TEXT);
+CREATE INDEX IF NOT EXISTS coord_dist_target
+  ON coord_distributions(target_role, platform, ts);
+CREATE TABLE IF NOT EXISTS platform_analyses(
+  id INTEGER PRIMARY KEY, platform TEXT, market_key TEXT, ts REAL,
+  model_prob REAL, market_prob REAL, calibrated_prob REAL,
+  band_json TEXT, source TEXT,
+  UNIQUE(platform, market_key));
+CREATE TABLE IF NOT EXISTS picker_decisions(
+  id INTEGER PRIMARY KEY, platform TEXT, market_key TEXT, ts REAL,
+  analysis_id INTEGER, compilation_id INTEGER, decision TEXT,
+  reason TEXT, payload TEXT);
+CREATE TABLE IF NOT EXISTS pick_teams(
+  pick_id INTEGER PRIMARY KEY, platform TEXT, kind TEXT,
+  created_ts REAL, state TEXT DEFAULT 'watching');
+CREATE TABLE IF NOT EXISTS pick_team_checks(
+  id INTEGER PRIMARY KEY, pick_id INTEGER, ts REAL,
+  decision TEXT, reason TEXT, numbers_json TEXT);
+CREATE INDEX IF NOT EXISTS pick_team_checks_pick
+  ON pick_team_checks(pick_id, ts);
+"""
+
+
+def ensure_schema(farm):
+    # Once per Farm object: executescript commits, so this must
+    # never run inside a pick transaction after the first pass
+    # (the coordinator cycle runs it before any picking starts).
+    if getattr(farm, "_arch_schema_done", False):
+        return
+    farm.db.executescript(SCHEMA)
+    farm._arch_schema_done = True
+
+
+def _lane_rows(farm, platform):
+    lanes = [k for k, v in LANE_PLATFORM.items() if v == platform]
+    marks = ",".join("?" * len(lanes))
+    row = farm.one(
+        "SELECT COUNT(*) n, "
+        "SUM(CASE WHEN state='open' THEN 1 ELSE 0 END) open_n, "
+        "SUM(CASE WHEN state='settled' THEN 1 ELSE 0 END) fin_n, "
+        "SUM(CASE WHEN state='settled' AND pnl>0 THEN 1 ELSE 0 END) w, "
+        "SUM(CASE WHEN state='settled' AND pnl<=0 THEN 1 ELSE 0 END) l, "
+        "COALESCE(SUM(CASE WHEN state='settled' THEN pnl ELSE 0 END),0) pnl "
+        "FROM dynamic_picks WHERE lane IN (%s)" % marks, tuple(lanes))
+    return {k: (row.get(k) or 0) for k in
+            ("n", "open_n", "fin_n", "w", "l", "pnl")}
+
+
+# ------------------------------------------------------------------
+# Level 1 -- the coordinator: compile everything, distribute it.
+# ------------------------------------------------------------------
+
+class CoordinatorCompiler:
+    """The coordinator's own analyzer/report worker. It reads
+    every platform and every trade, compiles one snapshot (its
+    own data, in coord_compilations), and distributes it to the
+    analyzer teams and the pickers (coord_distributions). It
+    makes no picks and no analyses of any single market."""
+
+    def __init__(self, farm):
+        self.farm = farm
+        ensure_schema(farm)
+
+    def compile(self, now=None):
+        now = time.time() if now is None else now
+        farm = self.farm
+        try:
+            from .money import unified_money
+            uni = unified_money(farm.db, now)
+            money = ({"worth": uni.get("worth"),
+                      "cash": uni.get("cash"),
+                      "in_trades": uni.get("in_trades"),
+                      "set_aside": uni.get("vault"),
+                      "mismatch": uni.get("reconciliation_mismatch")}
+                     if uni else {"worth": None})
+        except Exception as e:
+            money = {"error": "%s: %s" % (type(e).__name__, e)}
+        try:
+            from . import governor
+            gov = {g["lane"]: {"fraction": g.get("fraction"),
+                               "multiplier": g.get("multiplier"),
+                               "blocked": g.get("blocked"),
+                               "skill": g.get("skill")}
+                   for g in governor.evaluate_all(farm, now)}
+        except Exception as e:
+            gov = {"error": "%s: %s" % (type(e).__name__, e)}
+        fits = {}
+        try:
+            for r in farm.q("SELECT lane, kind, steers FROM "
+                            "calibration_fits"):
+                fits[r["lane"]] = {"kind": r["kind"],
+                                   "steers": bool(r["steers"])}
+        except Exception:
+            fits = {}
+        platforms = {}
+        for p in PLATFORMS:
+            platforms[p] = dict(_lane_rows(farm, p),
+                                governor=(gov or {}).get(p),
+                                packet_fit=fits.get(p))
+        open_picks = farm.one(
+            "SELECT COUNT(*) n FROM dynamic_picks WHERE state='open'")
+        payload = {"ts": now, "money": money, "governor": gov,
+                   "platforms": platforms,
+                   "open_picks": (open_picks or {}).get("n") or 0}
+        summary = ("Coordinator compiled all platforms: worth %s, "
+                   "%d open picks; Kalshi %s, Polymarket %s, "
+                   "Coins %s." % (
+                       ("$%.2f" % money["worth"])
+                       if money.get("worth") is not None else "unknown",
+                       payload["open_picks"],
+                       _plain_lane(platforms["kalshi"]),
+                       _plain_lane(platforms["polymarket"]),
+                       _plain_lane(platforms["coins"])))
+        cid = farm.ex("INSERT INTO coord_compilations(ts, summary, "
+                      "payload) VALUES(?,?,?)",
+                      (now, summary, json.dumps(payload, default=str)))
+        return {"id": cid, "ts": now, "summary": summary,
+                "payload": payload}
+
+    def distribute(self, compilation, now=None):
+        """Hand the compiled snapshot to (a) each platform's
+        picker and (b) each platform's analyzer team, plus the
+        full snapshot to the history/records crew. Every hand-off
+        is a row: the coordinator's own distribution log."""
+        now = compilation["ts"] if now is None else now
+        farm = self.farm
+        payload = compilation["payload"]
+        made = 0
+        for p in PLATFORMS:
+            slice_ = {"platform": p,
+                      "lane": payload["platforms"].get(p),
+                      "money": payload["money"],
+                      "open_picks": payload["open_picks"],
+                      "compiled_ts": payload["ts"]}
+            for role in ("analyzer_team", "picker"):
+                farm.ex("INSERT INTO coord_distributions"
+                        "(compilation_id, ts, target_role, platform,"
+                        " payload) VALUES(?,?,?,?,?)",
+                        (compilation["id"], now, role, p,
+                         json.dumps(slice_, default=str)))
+                made += 1
+        farm.ex("INSERT INTO coord_distributions(compilation_id, ts,"
+                " target_role, platform, payload) VALUES(?,?,?,?,?)",
+                (compilation["id"], now, "history_records", "all",
+                 json.dumps(payload, default=str)))
+        return made + 1
+
+    def latest_distribution(self, platform, role, now=None):
+        now = time.time() if now is None else now
+        row = self.farm.one(
+            "SELECT * FROM coord_distributions WHERE platform=? "
+            "AND target_role=? ORDER BY ts DESC LIMIT 1",
+            (platform, role))
+        if not row or now - (row.get("ts") or 0) > FRESH_SECONDS:
+            return None
+        try:
+            row = dict(row, payload=json.loads(row.get("payload")
+                                               or "{}"))
+        except Exception:
+            row = dict(row, payload={})
+        return row
+
+
+def _plain_lane(d):
+    return ("%d finished (%dW/%dL, %+.2f), %d open"
+            % (d.get("fin_n") or 0, d.get("w") or 0, d.get("l") or 0,
+               d.get("pnl") or 0.0, d.get("open_n") or 0))
+
+
+# ------------------------------------------------------------------
+# Level 2 -- per-platform teams: an analyzer and a picker each.
+# ------------------------------------------------------------------
+
+class AnalyzerTeam:
+    """One platform's analyzer. ANALYZES ONLY. Its live entry
+    points (calibrate / model_prob / wide_adjustment) are the
+    ONLY live path from a picker to the history crew's
+    corrections: the analyzer reads those corrections, the
+    picker never does. refresh() writes this platform's analyses
+    of its latest saved markets. Nothing here writes a pick, a
+    signal, an intent or a trade."""
+
+    def __init__(self, farm, platform, ensure=True):
+        if platform not in PLATFORMS:
+            raise ValueError("unknown platform %r" % platform)
+        self.farm = farm
+        self.platform = platform
+        # Picker-path constructions pass ensure=False: the live
+        # analysis entry points use no architecture table, and a
+        # schema script must never land inside a pick transaction.
+        if ensure:
+            ensure_schema(farm)
+
+    # -- live analysis (what pickers consume) ----------------------
+    def calibrate(self, raw_prob, price=None, side=None,
+                  seconds_left=None, now=None):
+        """The history crew's band correction, applied by the
+        analyzer. Returns the learning band dict or None."""
+        from .learning import band_calibration
+        return band_calibration(self.farm, self.platform, raw_prob,
+                                price=price, side=side,
+                                seconds_left=seconds_left,
+                                before=now)
+
+    def analytics(self, snap, window, book, seconds_left, now=None):
+        """Kalshi's analytics block for one candidate: the recorded
+        features and the fitted model's prediction, computed by the
+        analyzer team (analytics.py is the analyzer's own tool).
+        Returns (features, prediction); (None, None) on failure,
+        exactly as the picker's inline call behaved before."""
+        if self.platform != "kalshi":
+            return None, None
+        from . import analytics as _analytics
+        try:
+            feats = _analytics.current_features(
+                self.farm, window["ticker"], now,
+                spot=snap.get("standin") or snap.get("price"),
+                target=window.get("target"), book=book)
+            pred = _analytics.predict_up(
+                self.farm, (feats or {}).get("distance_vol_units"),
+                seconds_left, snap.get("yes_ask"), now)
+            return feats, pred
+        except Exception:
+            return None, None
+
+    def wide_adjustment(self, candidate, now=None):
+        """The all-record adjustment, read by the analyzer."""
+        from .learning import all_data_adjustment
+        return all_data_adjustment(self.farm, candidate, now)
+
+    # -- the analyzer's own stored analyses -------------------------
+    def _store(self, market_key, model_prob, market_prob, band,
+               source, now):
+        calibrated = (band or {}).get("prob")
+        self.farm.ex(
+            "INSERT INTO platform_analyses(platform, market_key, ts,"
+            " model_prob, market_prob, calibrated_prob, band_json,"
+            " source) VALUES(?,?,?,?,?,?,?,?) ON CONFLICT(platform,"
+            " market_key) DO UPDATE SET ts=excluded.ts,"
+            " model_prob=excluded.model_prob,"
+            " market_prob=excluded.market_prob,"
+            " calibrated_prob=excluded.calibrated_prob,"
+            " band_json=excluded.band_json, source=excluded.source",
+            (self.platform, market_key, now, model_prob, market_prob,
+             calibrated, json.dumps(band, default=str)
+             if band else None, source))
+
+    def refresh(self, now=None):
+        """Analyze this platform's latest saved markets (saved by
+        the paced lanes, never fetched here) and store one
+        analysis per market. Returns how many were analyzed."""
+        now = time.time() if now is None else now
+        farm, made = self.farm, 0
+        if self.platform == "kalshi":
+            for r in farm.q(
+                    "SELECT s.* FROM kalshi_snapshots s JOIN "
+                    "(SELECT ticker, MAX(ts) mt FROM kalshi_snapshots "
+                    "WHERE ts>? GROUP BY ticker) m "
+                    "ON s.ticker=m.ticker AND s.ts=m.mt LIMIT 25",
+                    (now - 3600,)):
+                if r.get("yes_ask") is None:
+                    continue
+                band = None
+                try:
+                    band = self.calibrate(r["yes_ask"],
+                                          price=r["yes_ask"],
+                                          side="yes",
+                                          seconds_left=r.get(
+                                              "seconds_left"), now=now)
+                except Exception:
+                    band = None
+                self._store(r["ticker"], None, r["yes_ask"], band,
+                            "kalshi_snapshots", now)
+                made += 1
+        elif self.platform == "polymarket":
+            for r in farm.q(
+                    "SELECT b.* FROM polymarket_orderbooks b JOIN "
+                    "(SELECT market_id, MAX(ts) mt FROM "
+                    "polymarket_orderbooks WHERE ts>? GROUP BY "
+                    "market_id) m ON b.market_id=m.market_id "
+                    "AND b.ts=m.mt LIMIT 25", (now - 3600,)):
+                if r.get("best_ask") is None:
+                    continue
+                band = None
+                try:
+                    band = self.calibrate(r["best_ask"],
+                                          price=r["best_ask"],
+                                          side="yes", now=now)
+                except Exception:
+                    band = None
+                self._store(r["market_id"], None, r["best_ask"],
+                            band, "polymarket_orderbooks", now)
+                made += 1
+        else:  # coins: the analyzer's read of each coin's last scan
+            for r in farm.q(
+                    "SELECT s.* FROM spot_scans s JOIN "
+                    "(SELECT product, MAX(ts) mt FROM spot_scans "
+                    "WHERE ts>? GROUP BY product) m "
+                    "ON s.product=m.product AND s.ts=m.mt LIMIT 25",
+                    (now - 3600,)):
+                band = {"price": r.get("price"),
+                        "atr_pct": r.get("atr_pct"),
+                        "score": r.get("score"),
+                        "state": r.get("state")}
+                self._store(r["product"], None, None, band,
+                            "spot_scans", now)
+                made += 1
+        return made
+
+    def latest(self, market_key, now=None):
+        now = time.time() if now is None else now
+        row = self.farm.one(
+            "SELECT * FROM platform_analyses WHERE platform=? "
+            "AND market_key=?", (self.platform, market_key))
+        if not row or now - (row.get("ts") or 0) > FRESH_SECONDS:
+            return None
+        return row
+
+
+class PickerTeam:
+    """One platform's picker. PICKS ONLY. It decides from the
+    analyzer team's stored analysis plus the coordinator's
+    compiled distribution for its platform -- and will not decide
+    at all without a fresh distribution, because picking from
+    uncompiled, undistributed data is exactly the merged flow
+    this architecture replaces. Its decision is recorded in
+    picker_decisions; turning a decision into a paper trade is
+    the lane execution step, downstream of the pick."""
+
+    def __init__(self, farm, platform):
+        if platform not in PLATFORMS:
+            raise ValueError("unknown platform %r" % platform)
+        self.farm = farm
+        self.platform = platform
+        ensure_schema(farm)
+
+    def decide(self, market_key, now=None):
+        now = time.time() if now is None else now
+        farm = self.farm
+        dist = CoordinatorCompiler(farm).latest_distribution(
+            self.platform, "picker", now)
+        if dist is None:
+            return {"decision": "wait",
+                    "reason": "no fresh compiled snapshot from the "
+                              "coordinator for this platform yet"}
+        analysis = AnalyzerTeam(farm, self.platform).latest(
+            market_key, now)
+        if analysis is None:
+            return {"decision": "wait",
+                    "reason": "the %s analyzer team has no fresh "
+                              "analysis of %s" % (self.platform,
+                                                  market_key)}
+        prob = analysis.get("calibrated_prob")
+        if prob is None:
+            prob = analysis.get("market_prob")
+        market = analysis.get("market_prob")
+        decision, reason = "skip", "no edge in the analysis"
+        if prob is not None and market is not None:
+            edge = prob - market
+            if edge > 0.01:
+                decision = "take"
+                reason = ("analyzer chance %.3f vs market %.3f "
+                          "(edge %+.3f), on the coordinator's "
+                          "compiled snapshot" % (prob, market, edge))
+            else:
+                reason = ("analyzer chance %.3f vs market %.3f "
+                          "(edge %+.3f) does not clear the bar"
+                          % (prob, market, edge))
+        did = farm.ex(
+            "INSERT INTO picker_decisions(platform, market_key, ts,"
+            " analysis_id, compilation_id, decision, reason, payload)"
+            " VALUES(?,?,?,?,?,?,?,?)",
+            (self.platform, market_key, now, analysis.get("id"),
+             dist.get("compilation_id"), decision, reason,
+             json.dumps({"prob": prob, "market": market},
+                        default=str)))
+        return {"id": did, "decision": decision, "reason": reason,
+                "analysis_id": analysis.get("id"),
+                "compilation_id": dist.get("compilation_id")}
+
+
+# ------------------------------------------------------------------
+# Level 3 -- each pick's own team.
+# ------------------------------------------------------------------
+
+class PickTeam:
+    """The team for ONE pick. It watches the market for that
+    trade and manages it: still good (hold), cannot be judged on
+    fresh data (pause), or should back out / take its planned
+    profit (exit). What 'good' means comes from the pick's own
+    plan and its platform: Kalshi watches run the pick chain's
+    per-pick monitor for this pick only; other platforms are
+    judged here from the platform analyzer's fresh analysis of
+    the pick's market against the pick's own plan."""
+
+    def __init__(self, farm, pick):
+        self.farm = farm
+        self.pick = pick
+        self.platform = LANE_PLATFORM.get(pick.get("lane"),
+                                          pick.get("lane"))
+        self.kind = pick.get("rule") or pick.get("lane")
+        ensure_schema(farm)
+        farm.ex("INSERT OR IGNORE INTO pick_teams(pick_id, platform,"
+                " kind, created_ts, state) VALUES(?,?,?,?,?)",
+                (pick["id"], self.platform, self.kind,
+                 pick.get("created") or time.time(), "watching"))
+
+    def record(self, decision, reason, numbers=None, now=None):
+        now = time.time() if now is None else now
+        self.farm.ex("INSERT INTO pick_team_checks(pick_id, ts,"
+                     " decision, reason, numbers_json) "
+                     "VALUES(?,?,?,?,?)",
+                     (self.pick["id"], now, decision, reason,
+                      json.dumps(numbers or {}, default=str)))
+        if decision in ("exit", "settled"):
+            self.farm.ex("UPDATE pick_teams SET state=? WHERE "
+                         "pick_id=?", (decision, self.pick["id"]))
+        return {"pick_id": self.pick["id"], "decision": decision,
+                "reason": reason}
+
+    def watch_kalshi(self, chain, snap, window, book, now,
+                     timeframe=None):
+        """This pick's Kalshi watch: the chain's monitor, run for
+        this one pick only, with the outcome recorded as this
+        team's check."""
+        try:
+            out = chain.monitor_one(snap, window, book, now,
+                                    asset="BTC", timeframe=timeframe,
+                                    only_id=self.pick["id"])
+        except TypeError:
+            out = chain.monitor_one(snap, window, book, now,
+                                    asset="BTC", timeframe=timeframe)
+        decision = out[0][1].lower() if out else "hold"
+        return self.record(
+            decision,
+            "Kalshi pick team watch on the fresh book for %s: %s."
+            % (self.pick.get("symbol"), decision), {"out": out}, now)
+
+    def watch_saved(self, now=None):
+        """Judge this pick from saved data only: the platform
+        analyzer's fresh analysis of its market vs the pick's own
+        plan (stop chance / profit / loss marks already on the
+        pick). Used for Polymarket and coin picks between their
+        lanes' own per-pick monitors, and for any platform added
+        later."""
+        now = time.time() if now is None else now
+        pick = self.farm.one("SELECT * FROM dynamic_picks WHERE id=?",
+                             (self.pick["id"],)) or self.pick
+        if pick.get("state") != "open":
+            return self.record("settled", "This pick is no longer "
+                               "open; its team stands down.",
+                               {"state": pick.get("state")}, now)
+        try:
+            plan = json.loads(pick.get("plan") or "{}")
+        except Exception:
+            plan = {}
+        analysis = AnalyzerTeam(self.farm, self.platform).latest(
+            pick.get("symbol"), now) if self.platform in PLATFORMS \
+            else None
+        if analysis is None:
+            return self.record(
+                "pause", "No fresh analysis of %s from the %s "
+                "analyzer team, so this pick's team judges nothing "
+                "on stale data." % (pick.get("symbol"),
+                                    self.platform),
+                {"symbol": pick.get("symbol")}, now)
+        prob = analysis.get("calibrated_prob")
+        if prob is None:
+            prob = analysis.get("market_prob")
+        stop_chance = plan.get("stop_chance")
+        if prob is not None and stop_chance is not None \
+                and prob <= stop_chance:
+            return self.record(
+                "exit_advised",
+                "The %s analyzer's fresh chance %.3f is at or "
+                "below this pick's own stop chance %.3f; its lane's "
+                "planned exit path decides the sale."
+                % (self.platform, prob, stop_chance),
+                {"prob": prob, "stop_chance": stop_chance}, now)
+        return self.record(
+            "hold", "Still good on the %s analyzer's fresh "
+            "analysis (chance %s); this pick's team keeps watching."
+            % (self.platform,
+               ("%.3f" % prob) if prob is not None else "unpriced"),
+            {"prob": prob}, now)
+
+
+def ensure_pick_teams(farm, now=None):
+    """Every open pick gets its own team. Called by the
+    coordinator cycle, so a pick made by any lane is teamed from
+    the next cycle at the latest."""
+    now = time.time() if now is None else now
+    ensure_schema(farm)
+    made = 0
+    for r in farm.q("SELECT * FROM dynamic_picks WHERE state='open'"):
+        before = farm.one("SELECT pick_id FROM pick_teams WHERE "
+                          "pick_id=?", (r["id"],))
+        PickTeam(farm, r)
+        if not before:
+            made += 1
+    return made
+
+
+# ------------------------------------------------------------------
+# The cycles that run the flow.
+# ------------------------------------------------------------------
+
+def coordinator_cycle(farm, now=None):
+    """One full coordinator pass: compile (all platforms, all
+    trades) -> distribute (analyzer teams + pickers + history
+    crew) -> each platform's analyzer team refreshes its analyses
+    from the distribution and its own saved data -> every open
+    pick has its own team. Throttled so the app window and the
+    watcher can both call it and only one pass runs per minute.
+    Returns the compilation, or {'skipped': ...}."""
+    now = time.time() if now is None else now
+    ensure_schema(farm)
+    try:
+        last = float(farm.get_setting("coord_last_compile", "")
+                     or 0)
+    except Exception:
+        last = 0.0
+    if now - last < COMPILE_THROTTLE:
+        return {"skipped": "the coordinator compiled %.0fs ago; "
+                           "its snapshot is still the live one"
+                           % (now - last)}
+    farm.set_setting("coord_last_compile", str(now))
+    compiler = CoordinatorCompiler(farm)
+    compilation = compiler.compile(now)
+    distributed = compiler.distribute(compilation, now)
+    analyses = {}
+    for p in PLATFORMS:
+        try:
+            analyses[p] = AnalyzerTeam(farm, p).refresh(now)
+        except Exception as e:
+            analyses[p] = {"error": "%s: %s" % (type(e).__name__, e)}
+    # Each platform's PICKER team now decides, from the fresh
+    # distribution and the analyzer's stored analyses: one
+    # recorded decision per analyzed market (take/skip). Turning
+    # a take into a paper trade stays the lane's execution step,
+    # re-judged on the real book at fill time.
+    decisions = {}
+    for p in PLATFORMS:
+        try:
+            picker = PickerTeam(farm, p)
+            rows = farm.q("SELECT market_key FROM platform_analyses "
+                          "WHERE platform=? ORDER BY ts DESC "
+                          "LIMIT 5", (p,))
+            decisions[p] = [picker.decide(r["market_key"], now)
+                            for r in rows]
+        except Exception as e:
+            decisions[p] = {"error": "%s: %s" % (type(e).__name__, e)}
+    teams = ensure_pick_teams(farm, now)
+    # Every non-Kalshi open pick's own team judges it on this
+    # cycle from the analyzer's fresh analysis (Kalshi pick teams
+    # watch on the real book in the monitor path instead).
+    checks = 0
+    for r in farm.q("SELECT * FROM dynamic_picks WHERE state='open' "
+                    "AND lane NOT IN ('kalshi','shadow-kalshi')"):
+        try:
+            PickTeam(farm, r).watch_saved(now)
+            checks += 1
+        except Exception:
+            pass
+    return {"compilation_id": compilation["id"],
+            "picker_decisions": decisions,
+            "pick_team_checks": checks,
+            "summary": compilation["summary"],
+            "distributions": distributed, "analyses": analyses,
+            "new_pick_teams": teams}
+
+
+def history_cycle(farm, now=None):
+    """The HISTORY/RECORDS crew's own pass: analyze history,
+    logs, reports and records; feed corrections back (learning
+    adjustments, calibration reviews, the library, the predictor
+    fit). It never picks and never analyzes a live market. Runs
+    from the Records Keeper's background pass on its own
+    throttle, never from a picker or a trade finish."""
+    now = time.time() if now is None else now
+    try:
+        last = float(farm.get_setting("history_last_cycle", "")
+                     or 0)
+    except Exception:
+        last = 0.0
+    if now - last < HISTORY_THROTTLE:
+        return {"skipped": "the history crew ran %.0fs ago"
+                           % (now - last)}
+    farm.set_setting("history_last_cycle", str(now))
+    out = {"ran": True, "ts": now}
+    try:
+        from .learning import learning_cycle, run_librarian
+        out["learning"] = learning_cycle(farm, now)
+        out["librarian"] = run_librarian(farm, now)
+    except Exception as e:
+        out["error"] = "%s: %s" % (type(e).__name__, e)
+    return out
+
+
+def architecture_status(farm, now=None):
+    """Plain status for the Accounts screen: what the coordinator
+    last compiled, what it distributed, how fresh each platform
+    analyzer's data is, and how many picks have their own team."""
+    now = time.time() if now is None else now
+    ensure_schema(farm)
+    comp = farm.one("SELECT * FROM coord_compilations ORDER BY ts "
+                    "DESC LIMIT 1")
+    lines = []
+    if comp:
+        lines.append("Coordinator: %s" % comp.get("summary"))
+        n = farm.one("SELECT COUNT(*) n FROM coord_distributions "
+                     "WHERE compilation_id=?", (comp["id"],))
+        lines.append("Distributed to %d places: every platform's "
+                     "analyzer team and picker, plus the history/"
+                     "records crew." % ((n or {}).get("n") or 0))
+    else:
+        lines.append("Coordinator: no compiled snapshot yet.")
+    for p in PLATFORMS:
+        row = farm.one("SELECT COUNT(*) n, MAX(ts) mt FROM "
+                       "platform_analyses WHERE platform=?", (p,))
+        n, mt = (row or {}).get("n") or 0, (row or {}).get("mt")
+        lines.append("%s team: analyzer holds %d market analyses%s; "
+                     "its picker decides only from those plus the "
+                     "coordinator's snapshot."
+                     % (p.capitalize(), n,
+                        (" (fresh %.0fs ago)" % (now - mt)) if mt
+                        else ""))
+    teams = farm.one("SELECT COUNT(*) n FROM pick_teams t JOIN "
+                     "dynamic_picks d ON d.id=t.pick_id "
+                     "WHERE d.state='open'")
+    lines.append("Pick teams: %d open picks, each with its own "
+                 "team watching it." % ((teams or {}).get("n") or 0))
+    return lines

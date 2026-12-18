@@ -1,0 +1,8 @@
+[Desktop Entry]
+Type=Application
+Name=Install DUBHUB
+Comment=Install by double-clicking
+Exec=python3 -c "import os,subprocess,sys; d=os.path.dirname(sys.argv[1]) if len(sys.argv)>1 and sys.argv[1] else os.getcwd(); subprocess.call(['python3', os.path.join(d, 'installer.py')])" %k
+Icon=system-software-install
+Terminal=false
+Categories=Utility;
