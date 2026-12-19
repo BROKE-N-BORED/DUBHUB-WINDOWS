@@ -10,16 +10,35 @@ NO real order was placed during this build. No funded account
 exists. Live-fire verification is a later, separate step requiring
 Joshua's go-ahead on the actual Windows machine.
 
+**Dec 18, 4:46 PM EST correction (Joshua):** the typed unlock
+phrases in the first build (`ENABLE REAL <LANE>`, `FIRST REAL
+ORDER <LANE>`) were friction he never asked for. Real mode now
+works exactly like paper mode, only with real money: ONE Paper /
+Real switch at the top of the app is the only control. Flipping it
+to Real turns every lane on at once, shifts the whole app theme
+red, and puts the words REAL MONEY on screen; flipping it back
+restores paper. No typed commands or special phrases exist
+anywhere in the flow — the audit script proves it mechanically
+(check 8 below). Everything else in this record — the gates inside
+the execution path, the ledger, the vault — is unchanged.
+
 ## Pass (a) — unit/integration tests, mocked venues
 
-`tests/test_realmode.py` (21 tests, all passing) with injectable
-transports and a fake DPAPI transform:
+`tests/test_realmode.py` (27 tests, all passing; the window switch
+test runs under `AGENT_FARM_QT_TESTS=1` like the other window
+tests) with injectable transports and a fake DPAPI transform:
 
-- Mode gates: fresh install is paper; enable needs the exact typed
-  phrase `ENABLE REAL <LANE>`; wrong phrase raises
-  NeedsConfirmation; the first-order confirmation
-  (`FIRST REAL ORDER <LANE>`) is a separate gate; halt blocks and
-  persists; every mutator refuses off Windows.
+- Mode gates: fresh install is paper; the top switch
+  (`set_app_mode`) flips every lane real at once and back; the
+  first real order after a flip needs nothing typed; flipping a
+  lane off stops only its orders; a dedicated test proves no
+  typed-phrase API or phrase text survives in any package source;
+  halt blocks and persists; every mutator refuses off Windows.
+- Theme: the paper and real stylesheets differ (real = paper plus
+  a full red override layer), the painted backdrop differs
+  between modes, and a window test clicks the actual top switch
+  and proves mode, switch text (PAPER / REAL MONEY), banner,
+  stylesheet, and backdrop all flip together and back.
 - Vault: secrets never stored in plaintext (vault file contains
   only DPAPI ciphertext + public metadata); redaction scrubs secret
   values and their base64 forms out of error text.
@@ -43,7 +62,7 @@ transports and a fake DPAPI transform:
 ## Pass (b) — code audit of every path to a real venue call
 
 `windows/audit_real_paths.py`, run against the tree: **AUDIT
-PASSED** (all 8 checks). It proves mechanically:
+PASSED** (all 10 checks). It proves mechanically:
 
 1. Only `agent_farm/realexec.py` imports a venue client module.
 2. Gate order inside `place_real_order`: IS_WINDOWS ->
@@ -60,6 +79,10 @@ PASSED** (all 8 checks). It proves mechanically:
    `enableWithdrawals`, Coinbase `can_transfer`).
 6. Every realmode mutator calls `_require_windows`.
 7. keyvault stores only `CryptProtectData` output.
+8. No typed unlock phrase exists anywhere in the package sources
+   (the phrase functions, the confirmation exception, and both
+   phrase texts are gone); the top Paper/Real switch is the only
+   real-mode control.
 
 ## Pass (c) — paper↔real parity
 
@@ -85,7 +108,7 @@ there is one intent format and one choke point.
 | 6 | Database exposed publicly | Yes | Both DBs are local files; the phone deck never serves DB content and binds LAN-only |
 | 7 | Third-party script/CDN integrity | Yes | No remote scripts; the deck page is self-contained; all wheels pinned by version in the build script |
 | 8 | SMS pumping | No | No SMS anywhere |
-| 9 | Prompt injection (untrusted content is data) | Yes | Market/model content never becomes a command; real actions require typed in-GUI phrases; coordinator commands touching real mode go through the same gate functions |
+| 9 | Prompt injection (untrusted content is data) | Yes | Market/model content never becomes a command; real mode is controlled only by the app's own top Paper/Real switch, on the machine itself, in the GUI — no message, command, or market content can flip it; execution still passes the same gate functions inside `place_real_order` |
 | 10 | Token/secret strength, secrets out of code | Yes | Deck token is 128-bit per session; keys live only in DPAPI; secret scan of the package found no key material |
 | 11 | Race conditions / idempotency | Yes | File locks via the platform layer; client_order_id idempotency at the venues + a 'sending' ledger row written before the call; transactional SQLite writes |
 | 12 | Account pre-hijacking | No | No account creation |

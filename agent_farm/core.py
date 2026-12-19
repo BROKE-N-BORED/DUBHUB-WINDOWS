@@ -9,7 +9,7 @@ Anything destructive, any shell command, and anything outward-facing
 waits for his click in Approvals. Nothing is ever sent, posted, listed
 or sold automatically, and no income is ever promised or invented.
 """
-from .timeutil import format_time as _local_time, local_date, local_datetime, parse_saved_time, stamp as _local_stamp
+from .timeutil import format_datetime as _local_datetime_text, format_time as _local_time, local_date, local_datetime, parse_saved_time, saved_stamp, stamp as _local_stamp
 import aifc
 import contextlib
 import datetime
@@ -37,13 +37,14 @@ import zipfile
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from pathlib import Path
 
-from .platform_layer import lock_handle, unlock_handle
+from . import https_ctx
+from .platform_layer import is_link, lock_handle, memory_info, unlock_handle
 from .spot import SpotLanes
 from .swarm import Swarm
 from .trading import TradingHive
 
 APP_NAME = "DUBHUB"
-VERSION = "2.2.0"
+VERSION = "2.4.1"
 
 TEMPLATE_EXTS = {".als", ".alp", ".adg", ".adv", ".alc", ".wav", ".aif",
                  ".aiff", ".mp3", ".flac", ".mid", ".midi", ".fxp", ".zip",
@@ -165,19 +166,39 @@ def _is_within(path, root):
         return False
 
 
+_WINDOWS_RESERVED = (
+    {"con", "prn", "aux", "nul"}
+    | {"com%d" % n for n in range(1, 10)}
+    | {"lpt%d" % n for n in range(1, 10)})
+
+
 def _safe_archive_path(name):
     """A zip entry as a safe relative Path, or None.
 
-    Absolute paths, drive paths, backslashes, empty parts and ``..``
-    are all refused before anything is extracted.
+    Absolute paths, drive paths, backslashes, empty parts and
+    ``..`` are refused before anything is extracted -- and so is
+    every component Windows cannot create: illegal characters
+    (``<>:"|?*`` and controls, which also kills ``name:stream``
+    ADS syntax), reserved device stems with any extension
+    (``CON.txt``), and trailing dots/spaces (``notes.`` and
+    ``notes`` are the same file there).  A backup made on Linux
+    must not verify clean and then fail -- or silently lose a
+    file -- restoring on Windows.
     """
     text = str(name or "")
     if (not text or text.startswith(("/", "\\")) or "\\" in text
             or re.match(r"^[A-Za-z]:", text)):
         return None
     parts = text.split("/")
-    if any(part in ("", ".", "..") for part in parts):
-        return None
+    for part in parts:
+        if part in ("", ".", ".."):
+            return None
+        if part != part.rstrip(". "):
+            return None
+        if any(c in '<>:"|?*' or ord(c) < 32 for c in part):
+            return None
+        if part.split(".")[0].lower() in _WINDOWS_RESERVED:
+            return None
     return Path(*parts)
 
 
@@ -619,26 +640,31 @@ def classify_request(request):
 
 
 def now():
-    return local_datetime().strftime("%Y-%m-%d %H:%M:%S %Z")
+    return saved_stamp()
 
 
 def slug(text, fallback="item"):
+    """A filename-safe slug on both systems.  The character class
+    already removes everything Windows forbids in a name; the
+    reserved device names (CON, PRN, AUX, NUL, COM1-9, LPT1-9 --
+    reserved even with an extension, so "con.md" cannot be
+    created on Windows) get a suffix instead."""
     s = re.sub(r"[^A-Za-z0-9]+", "-", str(text)).strip("-").lower()
-    return (s[:60] or fallback)
+    s = s[:60].strip("-") or fallback
+    if s in _WINDOWS_RESERVED:
+        s += "-file"
+    return s
 
 
 def ram_status():
-    """Real headroom from /proc/meminfo, in plain words."""
-    info = {}
-    try:
-        for line in Path("/proc/meminfo").read_text().splitlines():
-            k, _, v = line.partition(":")
-            info[k] = int(v.strip().split()[0]) * 1024
-    except Exception:
+    """Real headroom, in plain words, from the platform layer
+    (which knows /proc/meminfo on Linux and the Windows memory
+    status call there -- reading /proc directly meant Windows
+    always answered "could not be read")."""
+    total, avail = memory_info()
+    if not total:
         return {"total": 0, "available": 0,
                 "text": "Memory could not be read on this computer."}
-    total = info.get("MemTotal", 0)
-    avail = info.get("MemAvailable", 0)
     gb = lambda n: "%.1f GB" % (n / 1e9)
     if avail < 1_500_000_000:
         verdict = ("Tight. Close some programs before loading a model, "
@@ -662,7 +688,7 @@ class OllamaClient:
 
     def _get(self, path):
         try:
-            with urllib.request.urlopen(self.base + path, timeout=10) as r:
+            with https_ctx.urlopen(self.base + path, timeout=10) as r:
                 return json.loads(r.read().decode("utf-8"))
         except Exception as e:
             raise OllamaError(
@@ -685,7 +711,7 @@ class OllamaClient:
             self.base + "/api/chat", data=body,
             headers={"Content-Type": "application/json"})
         try:
-            with urllib.request.urlopen(req, timeout=self.timeout) as r:
+            with https_ctx.urlopen(req, timeout=self.timeout) as r:
                 data = json.loads(r.read().decode("utf-8"))
         except Exception as e:
             raise OllamaError(
@@ -1517,7 +1543,7 @@ class Farm:
             beat = beats.get(key) or {}
             out[key] = {
                 "last_fetch_ts": ts,
-                "last_fetch": (local_datetime(ts).strftime("%Y-%m-%d %-I:%M %p %Z") if ts else ""),
+                "last_fetch": (_local_datetime_text(ts) if ts else ""),
                 "age_seconds": (None if not ts
                                 else max(0.0, now_ts - ts)),
                 "status": beat.get("status") or "",
@@ -1846,7 +1872,7 @@ class Farm:
                                else (_text_ts(ts) or 0), "kind": kind,
                                "text": text, "status": status,
                                "when": ts if isinstance(ts, str) else
-                               local_datetime(float(ts)).strftime("%Y-%m-%d %-I:%M %p %Z")})
+                               _local_datetime_text(float(ts))})
 
         for t in tasks[:100]:
             event(t.get("finished") or t.get("created"), "file work",
@@ -2130,13 +2156,13 @@ class Farm:
             dirs[:] = sorted(
                 name for name in dirs
                 if not _excluded_parts((relative_root / name).parts)
-                and not (root / name).is_symlink()
+                and not is_link(root / name)
                 and not (not relative_root.parts and name == "backups"))
             for name in sorted(names):
                 relative = relative_root / name
                 path = root / name
                 if (self._backup_relative_ok(relative)
-                        and path.is_file() and not path.is_symlink()
+                        and path.is_file() and not is_link(path)
                         and _file_is_safe(path)):
                     files.append(relative)
         return sorted(files, key=lambda path: path.as_posix())
@@ -2185,9 +2211,8 @@ class Farm:
                 seen.add(str(path))
                 out.append({"path": str(path),
                             "bytes": path.stat().st_size,
-                            "modified": local_datetime(
-                                path.stat().st_mtime).strftime(
-                                    "%Y-%m-%d %H:%M:%S %Z")})
+                            "modified": saved_stamp(
+                                path.stat().st_mtime)})
         return sorted(out, key=lambda r: r["modified"], reverse=True)
 
     def automatic_backup_if_due(self, folder=None, now_ts=None,
@@ -2307,7 +2332,7 @@ class Farm:
                         if progress:
                             progress(number, len(plan) + 1,
                                      "Backing up %s" % relative)
-                        if (not source.is_file() or source.is_symlink()
+                        if (not source.is_file() or is_link(source)
                                 or (kind == "file" and not
                                     self._backup_relative_ok(relative))):
                             continue
@@ -2392,7 +2417,10 @@ class Farm:
                              % error)
         with archive:
             names = archive.namelist()
-            if len(names) != len(set(names)):
+            # Case-insensitive too: Report.md + report.md are two
+            # files on Linux and one silently-overwritten file on
+            # Windows, so that backup is refused here, plainly.
+            if len(names) != len({n.lower() for n in names}):
                 raise ValueError("That backup has duplicate entries.")
             bad = archive.testzip()
             if bad:
@@ -2419,7 +2447,9 @@ class Farm:
             entries = manifest["entries"]
             paths = [entry.get("path") for entry in entries
                      if isinstance(entry, dict)]
-            if (len(paths) != len(entries) or len(paths) != len(set(paths))
+            if (len(paths) != len(entries)
+                    or len(paths) != len({str(p).lower()
+                                          for p in paths})
                     or set(names) != {"manifest.json"} | set(paths)):
                 raise ValueError(
                     "That backup does not match its own manifest.")
@@ -2565,6 +2595,19 @@ class Farm:
         """
         source = Path(path).expanduser()
         verified = self._validate_backup(source)
+        # The watcher holds its own database connection.  Restoring
+        # unlinks and replaces the database file: Linux lets that
+        # happen under a running watcher (which then keeps writing
+        # the old, unlinked copy) and Windows refuses outright,
+        # halfway through, after data files are already removed.
+        # Refuse plainly, before anything changes, on both.
+        from . import watcher as _watcher
+        if _watcher._watcher_pid(self.data_dir):
+            raise ValueError(
+                "The background watcher is running, so the restore "
+                "was not started and nothing was changed. Turn the "
+                "background watcher off in Settings, restore, then "
+                "turn it back on.")
         self.stop_all("Restore starting. New work is stopped.")
         if progress:
             progress(1, 4, "Backup checked")
@@ -2574,7 +2617,7 @@ class Farm:
     @contextlib.contextmanager
     def _recording_lock(self):
         """The same cross-process lock recording polls use."""
-        handle = open(self.data_dir / "recording-poll.lock", "a+")
+        handle = open(self.data_dir / "recording-poll.lock", "a+", encoding="utf-8")
         try:
             lock_handle(handle)
             try:
@@ -2906,12 +2949,12 @@ def scan_files(source, output_root=None):
         dirs[:] = sorted(
             name for name in dirs
             if not _excluded_parts((relative_root / name).parts)
-            and not (root / name).is_symlink()
+            and not is_link(root / name)
             and not (skip and _is_within(root / name, skip)))
         for name in sorted(names):
             path = root / name
             relative = relative_root / name
-            if (_excluded_parts(relative.parts) or path.is_symlink()
+            if (_excluded_parts(relative.parts) or is_link(path)
                     or not path.is_file() or not _file_is_safe(path)
                     or (skip and _is_within(path, skip))):
                 continue
@@ -2959,7 +3002,7 @@ def sellable(rows):
     for r in sorted(rows, key=lambda r: (len(r["rel"]), r["rel"])):
         if (r["size"] == 0 or r["ext"] not in KNOWN_EXTS
                 or _excluded_parts(Path(r["rel"]).parts)
-                or Path(r["path"]).is_symlink()
+                or is_link(Path(r["path"]))
                 or not Path(r["path"]).is_file()
                 or not _file_is_safe(r["path"])
                 or content_secret_hit(r["path"])):
@@ -2987,17 +3030,22 @@ def make_zip(folder, zip_path):
             dirs[:] = sorted(
                 name for name in dirs
                 if not _excluded_parts((relative_root / name).parts)
-                and not (root / name).is_symlink())
+                and not is_link(root / name))
             for name in sorted(names):
                 p = root / name
                 relative = relative_root / name
-                if (_excluded_parts(relative.parts) or p.is_symlink()
+                if (_excluded_parts(relative.parts) or is_link(p)
                         or not p.is_file()
                         or p.resolve() == zip_path.resolve()):
                     continue
                 info = zipfile.ZipInfo(relative.as_posix())
-                mode = 0o100755 if (p.suffix in (".sh", ".desktop")
-                                    or os.access(p, os.X_OK)) else 0o100644
+                # X_OK degrades to "exists" on Windows, which
+                # would mark every file executable; the suffix
+                # check is case-insensitive like every other.
+                mode = 0o100755 if (
+                    p.suffix.lower() in (".sh", ".desktop")
+                    or (os.name != "nt"
+                        and os.access(p, os.X_OK))) else 0o100644
                 info.external_attr = mode << 16
                 info.compress_type = zipfile.ZIP_DEFLATED
                 with open(p, "rb") as source, z.open(info, "w") as target:
@@ -3094,7 +3142,7 @@ def scan_exclusions(source):
         kept = []
         for name in sorted(dirs):
             relative = relative_root / name
-            if (root / name).is_symlink():
+            if is_link(root / name):
                 out.append({"file": relative.as_posix(),
                             "reason": "linked folder, never followed"})
             elif _excluded_parts(relative.parts):
@@ -3106,7 +3154,7 @@ def scan_exclusions(source):
         for name in sorted(names):
             relative = relative_root / name
             path = root / name
-            if path.is_symlink():
+            if is_link(path):
                 reason = "linked file, never followed"
             elif _excluded_parts(relative.parts):
                 reason = "hidden or secret name"
@@ -3668,7 +3716,7 @@ class Tools:
             store = existing / "listing" / "storefront.json"
             if store.is_file() and existing.resolve() != base.resolve():
                 try:
-                    old = json.loads(store.read_text())
+                    old = json.loads(store.read_text(encoding="utf-8"))
                 except Exception:
                     old = {}
                 if all(old.get(k) == product[k] for k in
@@ -3785,7 +3833,7 @@ class Tools:
                 "AND status='waiting'"):
             record = Path(old["payload"] or "") / "approval.json"
             try:
-                data = json.loads(record.read_text())
+                data = json.loads(record.read_text(encoding="utf-8"))
             except Exception:
                 continue
             if data.get("source") == product["source"]:
@@ -3869,12 +3917,24 @@ class Tools:
         for cand in (self.source / "leads.csv", self.source / "clients.csv"):
             # The same protection the scan gives every other file: a
             # linked leads file is never followed.
-            if (cand.is_file() and not cand.is_symlink()
+            if (cand.is_file() and not is_link(cand)
                     and not _excluded_parts((cand.name,))
                     and _is_within(cand, self.source)
                     and not content_secret_hit(cand)):
-                with open(cand, newline="", encoding="utf-8") as f:
-                    leads = [r for r in csv.DictReader(f) if any(r.values())]
+                # utf-8-sig eats a spreadsheet BOM (else the first
+                # header is "\ufeffbusiness" and every lead is
+                # renamed); a cp1252-saved CSV falls back instead
+                # of crashing on the first accented name.
+                try:
+                    with open(cand, newline="",
+                              encoding="utf-8-sig") as f:
+                        leads = [r for r in csv.DictReader(f)
+                                 if any(r.values())]
+                except UnicodeDecodeError:
+                    with open(cand, newline="",
+                              encoding="cp1252") as f:
+                        leads = [r for r in csv.DictReader(f)
+                                 if any(r.values())]
                 break
         if not leads:
             write_csv(d / "leads.csv", ["business", "contact", "what they need"],
@@ -4028,6 +4088,8 @@ class Tools:
         plan = []
         for r in rows:
             kind = (r["ext"].lstrip(".") or "other")
+            if kind.lower() in _WINDOWS_RESERVED:
+                kind += "-files"
             dest = d / kind / r["name"]
             dest.parent.mkdir(parents=True, exist_ok=True)
             n = 2
@@ -4334,7 +4396,9 @@ class Coordinator:
             if match:
                 path = match.group(1).strip()
             else:
-                match = re.search(r"(?:^|\s)(~/.*|/.*)$", request.strip())
+                match = re.search(
+                    r"(?:^|\s)(~/.*|/.*|[A-Za-z]:[\\/].*)$",
+                    request.strip())
                 path = match.group(1).strip() if match else ""
         path = path.rstrip(".")
         if not path:
@@ -4596,7 +4660,7 @@ class Coordinator:
                 store = existing / "listing" / "storefront.json"
                 if (product["unchanged"] and store.is_file()
                         and (existing / "template-pack.zip").is_file()):
-                    old = json.loads(store.read_text())
+                    old = json.loads(store.read_text(encoding="utf-8"))
                     if all(old.get(k) == product[k] for k in
                            ("title", "price", "licence", "version")):
                         return self._chat_result(
@@ -4863,7 +4927,8 @@ def approve(farm, approval_id, source, output_root, confirmed=False):
     if a["kind"] == "shell":
         p = subprocess.run(a["payload"], shell=True, cwd=str(source)
                            if Path(source).is_dir() else None,
-                           capture_output=True, text=True, timeout=300)
+                           capture_output=True, text=True, errors="replace",
+                           timeout=300)
         result = "Exit %d\n%s%s" % (p.returncode, p.stdout[-4000:],
                                     p.stderr[-2000:])
         out = write(Path(output_root) / ("command-%d.txt" % approval_id),

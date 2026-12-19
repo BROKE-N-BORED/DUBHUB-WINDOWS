@@ -1589,6 +1589,43 @@ def _band_calibration_own(farm, lane, raw_prob, price=None, side=None,
                                    100 * corrected))}
 
 
+def _apply_steering(farm, out, lane_key, side_key, price, before):
+    """The history crew's band verdict, applied last so it wins
+    over every softer correction (accuracy.band_verdict): where
+    the model's calls in this band have run at/below the price
+    over a real graded record, the corrected chance is pulled
+    TO the price -- the gap is treated as no edge -- until new
+    graded chances earn it back.  Where its calls have beaten
+    the price, the gap is kept and the record says so.  Thin or
+    contested evidence changes nothing.  The verdict and its
+    source ride on the pick (``steering``) and its plain line
+    leads the pick's own words."""
+    if price is None or out.get("prob") is None:
+        return out
+    try:
+        from . import accuracy
+        verdict = accuracy.band_verdict(
+            farm, lane_key, out.get("band") or "unrecorded",
+            side=side_key, price=price, before=before,
+            own_record_n=out.get("n"))
+    except Exception:
+        return out
+    if not verdict or verdict.get("verdict") not in (
+            "pulled", "trusted"):
+        return out
+    out = dict(out)
+    out["steering"] = verdict
+    if verdict["verdict"] == "pulled":
+        out["pre_steering_prob"] = out.get("prob")
+        out["prob"] = round(max(0.01, min(0.99, float(price))), 6)
+        out["plain"] = verdict["plain"] + " " + (out.get("plain")
+                                                 or "")
+    else:
+        out["plain"] = (out.get("plain") or "") + " " \
+            + verdict["plain"]
+    return out
+
+
 def band_calibration(farm, lane, raw_prob, price=None, side=None,
                      seconds_left=None, before=None):
     """The correction a pick actually uses: the lane's own graded
@@ -1606,11 +1643,11 @@ def band_calibration(farm, lane, raw_prob, price=None, side=None,
                                 before=before)
     if raw_prob is None or out.get("prob") is None:
         return out
+    lane_key = "kalshi" if str(lane or "") in (
+        "kalshi", "shadow-kalshi") else str(lane or "")
+    side_key = "no" if str(side or "yes").lower() == "no" else "yes"
     try:
         from . import packets
-        lane_key = "kalshi" if str(lane or "") in (
-            "kalshi", "shadow-kalshi") else str(lane or "")
-        side_key = "no" if str(side or "yes").lower() == "no" else "yes"
         raw_yes = (1.0 - float(raw_prob)) if side_key == "no" \
             else float(raw_prob)
         anchor_yes = None
@@ -1622,14 +1659,16 @@ def band_calibration(farm, lane, raw_prob, price=None, side=None,
     except Exception:
         corr = None
     if not corr:
-        return out
+        return _apply_steering(farm, out, lane_key, side_key,
+                               price, before)
     prob = corr["prob"] if side_key == "yes" else 1.0 - corr["prob"]
     out = dict(out)
     out["own_prob"] = out.get("prob")
     out["prob"] = round(max(0.01, min(0.99, prob)), 6)
     out["packet"] = corr
     out["plain"] = (out.get("plain") or "") + " " + corr["plain"]
-    return out
+    return _apply_steering(farm, out, lane_key, side_key,
+                           price, before)
 
 
 def accuracy_report(farm, now=None):

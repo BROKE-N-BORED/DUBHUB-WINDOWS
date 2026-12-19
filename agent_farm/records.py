@@ -1945,7 +1945,7 @@ class RecordsKeeper:
         now = time.time() if now is None else now
         started = time.monotonic()
         deadline = started + max(0.0, float(seconds))
-        handle = open(self.data_dir / "records-keeper.lock", "a+")
+        handle = open(self.data_dir / "records-keeper.lock", "a+", encoding="utf-8")
         try:
             lock_handle(handle, nonblocking=True)
         except BlockingIOError:

@@ -12,8 +12,8 @@ from pathlib import Path
 
 from .alerts import urgent_exit_state
 from .timeutil import (day_bounds, format_day, format_time,
-                       local_date, local_datetime, parse_saved_time,
-                       timezone_name)
+                       local_date, local_datetime, local_midnight,
+                       parse_saved_time, timezone_name)
 from .money import unified_money
 
 
@@ -950,11 +950,14 @@ def books_table(farm, now=None):
 def period_results(farm, now=None):
     now = time.time() if now is None else now
     local = local_datetime(now)
+    # Midnights built from the bare date: replacing the hour on an
+    # aware "now" keeps today's fixed offset and lands an hour off
+    # on a daylight-saving day.
+    today = local.date()
     starts = {
-        "today": local.replace(hour=0, minute=0, second=0, microsecond=0),
-        "week": (local - timedelta(days=local.weekday())).replace(
-            hour=0, minute=0, second=0, microsecond=0),
-        "month": local.replace(day=1, hour=0, minute=0, second=0, microsecond=0),
+        "today": local_midnight(today),
+        "week": local_midnight(today - timedelta(days=today.weekday())),
+        "month": local_midnight(today.replace(day=1)),
     }
     settled = [r for r in _rows(farm, "SELECT * FROM dynamic_picks")
                if r.get("state") == "settled"]
@@ -2102,10 +2105,12 @@ def approval_plain(row):
         path = Path(payload).expanduser() if payload else None
         if path and path.is_file() and path.stat().st_size <= 200000:
             try:
-                lines.append(path.read_text(errors="ignore")[:8000])
+                lines.append(path.read_text(errors="ignore", encoding="utf-8")[:8000])
             except Exception:
                 lines.append("The note file could not be read: " + payload)
-        elif payload and not payload.startswith(("/", "~")):
+        elif (payload and not payload.startswith(("/", "~"))
+                and not (len(payload) > 2 and payload[1] == ":"
+                         and payload[2] in "\\/")):
             lines.append(payload)
         elif payload:
             lines.append("Note file: " + payload)
@@ -2197,7 +2202,7 @@ def answer_chat(farm, request, context=None, now=None):
         return "\n".join(lines)
     if "today" in low or "what happened" in low:
         local = local_datetime(now)
-        start = local.replace(hour=0, minute=0, second=0, microsecond=0).timestamp()
+        start = local_midnight(local.date()).timestamp()
         picks = _rows(farm, "SELECT * FROM dynamic_picks")
         judged = [r for r in picks if (r.get("created") or 0) >= start]
         finished = [r for r in picks if r.get("state") == "settled"

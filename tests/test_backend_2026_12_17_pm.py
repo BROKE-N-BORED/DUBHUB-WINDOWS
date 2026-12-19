@@ -37,12 +37,28 @@ class TimingVaultSizing(Case):
         self.assertIsNone(polymarket.horizon_reason(0.1))
         self.assertTrue(polymarket.horizon_reason(0))
     def test_vault_unchosen_and_zero(self):
-        self.assertFalse(vault_status(self.f)["sweeps_on"])
+        # Corrected setup (2026-12-19): starting fake money
+        # chooses Joshua's 75% at setup, origin recorded.
+        v = vault_status(self.f)
+        self.assertTrue(v["sweeps_on"])
+        self.assertEqual(v["effective_pct"],75)
+        self.assertEqual(v["pct_origin"],"joshua")
+        self.assertTrue(v["chosen"])
+        # A stored percent with no choice behind it (the
+        # pre-fix install state) still sweeps nothing.
+        self.f.set_setting("vault_pct_chosen","")
+        self.f.set_setting("vault_pct_origin","")
         self.f.set_setting("dyn_vault_pct","25")  # old code-written
         v = vault_status(self.f); self.assertEqual(v["effective_pct"],0)
         self.assertEqual(v["stored_pct"],25)
+        self.assertFalse(v["sweeps_on"])
+        # A chosen 0% is a real choice, recorded as one:
+        # sweeps off by choice, not by absence.
         self.f.trading.picks.save_settings({"vault_pct":"0"})
-        self.assertTrue(vault_status(self.f)["chosen"])
+        v = vault_status(self.f)
+        self.assertTrue(v["chosen"])
+        self.assertFalse(v["sweeps_on"])
+        self.assertTrue(v["off_by_choice"])
     def test_earned_sizing(self):
         base=dict(lane="kalshi",symbol="W",group_key="g",price=.4,calibrated_prob=.65,edge=.2,liquidity=10000,spread=.01,seconds_left=600,timeframe_seconds=900,evidence_class="positive_evidence")
         small=allocate([dict(base,evidence_n=0)],{"allowance":1000})[0]["dollars"]

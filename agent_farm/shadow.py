@@ -85,7 +85,15 @@ KALSHI_BANDS = ((KALSHI_T12, 660.0, 720.0), (KALSHI_T10, 540.0, 600.0))
 # STRICTLY over 3 cents ("edge_after_fee_gt" in the registered
 # parameters). The shadow evidence fill stays unconditional; only
 # the money rechecks it.
-KALSHI_EDGE_BAR = 0.03
+KALSHI_EDGE_BAR = 0.03     # PRIOR: the edge analyst (edge.py) owns
+# the registered lane's bar now and moves it from the lane's graded
+# outcomes; this constant is the starting value and the fallback.
+
+
+def _registered_bar(farm):
+    from . import edge as _edge
+    value = _edge.value_for(farm, "kalshi", "registered", "edge_bar")
+    return KALSHI_EDGE_BAR if value is None else float(value)
 # A minute poll's next book, with the lane's own 180-second
 # freshness limit (kalshi_decision, the intent's max data age) as
 # the bound -- the same next-poll window trading.py's live-recorded
@@ -300,8 +308,13 @@ def _kalshi_work(item):
     snap, window, book, view = (item["snapshot"], item["window"],
                                 item["book"], item["view"])
     at, close, left = item["at"], item["close"], item["seconds_left"]
+    # The bar in force for this decision, supplied by the caller
+    # from the edge analyst's learned value; the constant is the
+    # prior for items built without one.
+    bar = item.get("edge_bar")
+    bar = KALSHI_EDGE_BAR if bar is None else float(bar)
     numbers = {"timing_seconds_left": item["timing"],
-               "seconds_left": left,
+               "seconds_left": left, "edge_bar": bar,
                "spot": snap.get("standin"), "target": window.get("target"),
                "vol_1h": view.get("vol"), "vol_steps": view.get("returns"),
                "settlement_variance": "sigma^2(T-40)",
@@ -321,7 +334,7 @@ def _kalshi_work(item):
                                  "chance": chance, "edge": edge}
                 if best is None or edge > best[2]:
                     best = (side, chance, edge, ask)
-    verdict = ("shadow_pick" if best and best[2] > KALSHI_EDGE_BAR
+    verdict = ("shadow_pick" if best and best[2] > bar
                else "no_model" if prob is None else "no_edge")
     intent = None
     if verdict == "shadow_pick":
@@ -359,7 +372,7 @@ def _kalshi_work(item):
             signal_ts=close, shadow_state="pending_fill",
             max_loss_dollars=round(contracts * ask + fee, 6),
             loss_policy="full_stake", quantity=contracts,
-            edge=edge, base_edge_bar=KALSHI_EDGE_BAR, seconds_left=left,
+            edge=edge, base_edge_bar=bar, seconds_left=left,
             vol_1h=numbers.get("vol_1h"),
             spread=(round(numbers["yes"]["ask"]
                           + numbers["no"]["ask"] - 1.0, 6)
@@ -409,6 +422,7 @@ def kalshi_decision(farm, result, now):
                                    vol_lookback_seconds=3600,
                                    minimum_returns=25)
     item = {"key": ticker, "variant_id": variant, "symbol": ticker,
+            "edge_bar": _registered_bar(farm),
             "snapshot": dict(snap), "window": dict(window),
             "book": dict(book), "view": dict(view), "at": at,
             "close": close, "seconds_left": left, "timing": timing,
@@ -497,12 +511,17 @@ def _fill_work(item):
                 "fill_ts": book["receipt_ts"], "fill_price": ask}
     fee = taker_fee(contracts, ask)
     prob = r.get("model_prob")
+    try:
+        fill_bar = float(json.loads(r.get("numbers") or "{}")
+                         .get("edge_bar") or KALSHI_EDGE_BAR)
+    except (TypeError, ValueError):
+        fill_bar = KALSHI_EDGE_BAR
     if (prob is None or not r.get("decision_ts")
             or not r["decision_ts"] < book["receipt_ts"]
             <= r["decision_ts"] + KALSHI_FILL_MAX_LATENCY_SECONDS
             or book["receipt_ts"] >= r["signal_ts"]
             or float(prob) - ask - fee / contracts
-            <= KALSHI_EDGE_BAR):
+            <= fill_bar):
         return {"id": r["id"], "action": "no_fill",
                 "fill_ts": book["receipt_ts"], "fill_price": ask}
     numbers = json.loads(r["numbers"] or "{}")
@@ -955,7 +974,7 @@ def import_daily_cache(farm, directory, now=None):
             continue
         rows = [(COIN_SOURCE, symbol, float(r[0]), float(r[3]),
                  float(r[2]), float(r[1]), float(r[4]), float(r[5]))
-                for r in json.loads(path.read_text())
+                for r in json.loads(path.read_text(encoding="utf-8"))
                 if len(r) >= 6 and float(r[0]) + DAY <= now
                 and min(float(r[1]), float(r[2]), float(r[3]),
                         float(r[4])) > 0]
@@ -1162,12 +1181,14 @@ def _kalshi_crew(farm, shadow, intent, alloc, dollars, now):
          "No time left to be in this market.",
          {"seconds_left": left, "close_ts": close}),
         ("Strategy",
-         edge is not None and edge > KALSHI_EDGE_BAR,
+         edge is not None and edge > _registered_bar(farm),
          "Edge after the taker fee %.2f cents clears the "
-         "3.00-cent bar." % ((edge or 0) * 100),
-         "Edge after the taker fee is not over the 3.00-cent bar.",
+         "%.2f-cent bar." % ((edge or 0) * 100,
+                             _registered_bar(farm) * 100),
+         "Edge after the taker fee is not over the %.2f-cent bar."
+         % (_registered_bar(farm) * 100),
          {"edge": edge, "saved_edge": shadow["edge"],
-          "min_edge": KALSHI_EDGE_BAR}),
+          "min_edge": _registered_bar(farm)}),
         ("Fees/Liquidity",
          bool(depth and depth > 0) and fee is not None
          and (intent.get("spread") is None

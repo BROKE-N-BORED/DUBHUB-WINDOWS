@@ -22,6 +22,7 @@ exactly as it always has.
 import os
 import subprocess
 import sys
+import time
 from pathlib import Path
 
 IS_WINDOWS = os.name == "nt"
@@ -58,30 +59,34 @@ def default_data_dir(home=None):
 # Windows msvcrt.locking locks a byte range from the current file
 # position: byte 0 is locked here, which is the same single-writer
 # guarantee for these lock files (they hold no data, they are only
-# ever used as mutexes). One honest difference: the blocking Windows
-# call gives up after about ten seconds and raises OSError, where
-# flock would wait forever; every holder of these locks is a short
-# bounded pass, so in practice both behave the same, and a holder
-# that dies frees the lock on both systems.
+# ever used as mutexes). The blocking Windows call (LK_LOCK) gives
+# up after about ten seconds and raises OSError, where flock waits
+# as long as it takes -- and some holders here are NOT short: the
+# Kalshi state lock is held across a budget sleep and a network
+# call, and restore waits on the recording-poll lock for a whole
+# poll. So the blocking form retries the non-blocking call until
+# it lands, which is flock's behaviour spelled in Windows. A
+# holder that dies frees the lock on both systems.
 
 def lock_handle(handle, nonblocking=False):
     """Take the exclusive lock on an open file handle.
 
     With ``nonblocking=True`` a held lock raises BlockingIOError,
-    exactly what the POSIX call sites already catch.
+    exactly what the POSIX call sites already catch. The blocking
+    form waits indefinitely on both systems.
     """
     if IS_WINDOWS:
         import msvcrt
-        handle.seek(0)
-        mode = msvcrt.LK_NBLCK if nonblocking else msvcrt.LK_LOCK
-        try:
-            msvcrt.locking(handle.fileno(), mode, 1)
-        except OSError:
-            if nonblocking:
-                raise BlockingIOError(
-                    "the lock is held by another process")
-            raise
-        return
+        while True:
+            handle.seek(0)
+            try:
+                msvcrt.locking(handle.fileno(), msvcrt.LK_NBLCK, 1)
+                return
+            except OSError:
+                if nonblocking:
+                    raise BlockingIOError(
+                        "the lock is held by another process")
+                time.sleep(0.05)
     import fcntl
     fcntl.flock(handle, fcntl.LOCK_EX
                 | (fcntl.LOCK_NB if nonblocking else 0))
@@ -169,6 +174,22 @@ def pid_alive(pid):
     return True
 
 
+def is_link(path):
+    """True for a symlink OR a Windows directory junction.
+
+    The scans that refuse to follow links out of a picked folder
+    checked is_symlink() only; a junction is not a symlink and
+    os.walk(followlinks=False) still descends into one, so on
+    Windows a junction could pull outside files into a backup or
+    zip. os.path.isjunction exists on Python 3.12+ (both builds);
+    the getattr keeps older interpreters answering False.
+    """
+    if Path(path).is_symlink():
+        return True
+    isjunction = getattr(os.path, "isjunction", None)
+    return bool(isjunction and isjunction(path))
+
+
 # -- opening things and telling the person -----------------------------------
 
 def open_path(path):
@@ -217,7 +238,8 @@ def windows_toast(title, body, runner=None):
         done = (runner or subprocess.run)(
             ["powershell", "-NoProfile", "-NonInteractive",
              "-Command", _TOAST_SCRIPT],
-            capture_output=True, text=True, timeout=20, env=env)
+            capture_output=True, text=True, errors="replace",
+            timeout=20, env=env)
     except Exception as e:
         return False, "the desktop notification did not run (%s)" \
             % type(e).__name__
@@ -267,7 +289,8 @@ def memory_info():
         return 0, 0
     total = available = 0
     try:
-        for line in Path("/proc/meminfo").read_text().splitlines():
+        for line in Path("/proc/meminfo").read_text(
+                encoding="utf-8").splitlines():
             key, _, value = line.partition(":")
             if key == "MemTotal":
                 total = int(value.strip().split()[0]) * 1024

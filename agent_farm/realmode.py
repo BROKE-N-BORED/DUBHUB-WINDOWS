@@ -1,4 +1,4 @@
-"""Real-money mode: the state, the gates, and the marker.
+"""Real-money mode: the state and the marker.
 
 The rules Joshua set, implemented as the only way in:
 
@@ -6,21 +6,25 @@ The rules Joshua set, implemented as the only way in:
   missing real ledger, a crash, an update -- all of them mean
   paper. Nothing turns real mode on except the person, in the app,
   on purpose.
-* Real mode is per lane (kalshi / polymarket / coins). Turning one
-  lane on never turns another on.
-* Enabling a lane takes a typed phrase, not a click: the person
-  types ``ENABLE REAL KALSHI`` (the lane's own phrase). The first
-  real order on a lane takes a second typed phrase at order time
-  (``FIRST REAL ORDER KALSHI``). Both facts are recorded in the
-  real ledger's audit trail.
+* The control is ONE switch at the top of the app: Paper / Real.
+  Flipping it to Real turns real money on for the app's lanes;
+  flipping it back turns them off. One click each way, exactly
+  like the paper lanes' own controls -- no typed commands, no
+  special phrases, anywhere in the flow. Real mode then works
+  exactly like paper mode, only the orders are real.
 * The mode the person left is the mode that persists -- an update
   or a restart never changes it either way.
-* While any lane is on, the marker exists: every screen of the
-  Windows build carries an unmistakable REAL MONEY banner, driven
-  by :func:`marker` here, from the real ledger's own state.
+* While real mode is on, the whole app shows it: the theme shifts
+  color and the REAL MONEY banner is on every screen, driven by
+  :func:`marker` here, from the real ledger's own state.
 * A real halt (``stop_all_real``) blocks every real order and is
   separate from the paper Emergency Stop; the paper stop never
   touches real positions and the real halt never touches paper.
+
+Lane state is still recorded per lane in the real ledger (the
+switch sets every lane together), because orders, exits and the
+audit trail are per lane -- but no screen offers a per-lane real
+switch. The top switch is the control.
 
 This module is Windows-gated: every state-changing function refuses
 to run anywhere else, so the Linux build can contain the code and
@@ -38,11 +42,6 @@ class RealModeError(RuntimeError):
     pass
 
 
-class NeedsConfirmation(RealModeError):
-    """A typed confirmation is missing; the caller shows the phrase
-    to type. Raised before any venue is contacted."""
-
-
 def _require_windows():
     if not platform_layer.IS_WINDOWS:
         raise RealModeError(
@@ -54,14 +53,6 @@ def _ledger(data_dir):
     return RealLedger(data_dir)
 
 
-def enable_phrase(lane):
-    return "ENABLE REAL %s" % lane.upper()
-
-
-def first_order_phrase(lane):
-    return "FIRST REAL ORDER %s" % lane.upper()
-
-
 def _lane_key(lane, what):
     return "lane.%s.%s" % (lane, what)
 
@@ -70,8 +61,8 @@ def mode_state(data_dir):
     """The whole truth about real mode, from the real ledger only.
     No ledger file = paper, everywhere."""
     state = {"mode": "paper", "halted": False, "lanes": {
-        lane: {"enabled": False, "first_order_confirmed": False,
-               "enabled_ts": None} for lane in LANES}}
+        lane: {"enabled": False, "enabled_ts": None}
+        for lane in LANES}}
     if not _real_exists(data_dir):
         return state
     led = _ledger(data_dir)
@@ -81,8 +72,6 @@ def mode_state(data_dir):
             row = state["lanes"][lane]
             row["enabled"] = led.get_meta(
                 _lane_key(lane, "enabled"), "0") == "1"
-            row["first_order_confirmed"] = led.get_meta(
-                _lane_key(lane, "first_confirmed"), "0") == "1"
             ts = led.get_meta(_lane_key(lane, "enabled_ts"))
             row["enabled_ts"] = float(ts) if ts else None
         if any(r["enabled"] for r in state["lanes"].values()):
@@ -98,8 +87,9 @@ def any_real(data_dir):
 
 def marker(data_dir):
     """What the banner shows, or None in paper mode. The Windows
-    app renders this on every screen while it is not None, so the
-    mode can never be mistaken."""
+    app renders this on every screen while it is not None (and
+    shifts the whole theme with it), so the mode can never be
+    mistaken."""
     state = mode_state(data_dir)
     if state["mode"] != "real":
         return None
@@ -113,24 +103,44 @@ def marker(data_dir):
                       % (", ".join(on) if on else "nothing")}
 
 
-def enable_lane(data_dir, lane, typed):
-    """Turn one lane on. Requires the exact typed phrase."""
+def _set_lane(led, lane, on):
+    led.set_meta(_lane_key(lane, "enabled"), "1" if on else "0")
+    if on:
+        led.set_meta(_lane_key(lane, "enabled_ts"),
+                     repr(time.time()))
+
+
+def set_app_mode(data_dir, on):
+    """THE control: the top Paper/Real switch, flipped by the
+    person in the app. On turns real money on for every lane at
+    once; off turns every lane back to paper. One click, recorded
+    in the real ledger's audit trail."""
+    _require_windows()
+    led = _ledger(data_dir)
+    try:
+        for lane in LANES:
+            _set_lane(led, lane, bool(on))
+        led.event("mode_on" if on else "mode_off",
+                  "Real money turned %s for the whole app by the "
+                  "Paper/Real switch." % ("ON" if on else "OFF"))
+    finally:
+        led.close()
+    return mode_state(data_dir)
+
+
+def enable_lane(data_dir, lane):
+    """Turn one lane on in the ledger. The app's switch works
+    through :func:`set_app_mode`; this per-lane primitive is what
+    it is built from (and what a lane's own records key off)."""
     _require_windows()
     lane = str(lane).lower()
     if lane not in LANES:
         raise RealModeError("No such lane: %s" % lane)
-    if (typed or "").strip() != enable_phrase(lane):
-        raise NeedsConfirmation(
-            "To turn on real money for %s, type exactly: %s"
-            % (lane, enable_phrase(lane)))
     led = _ledger(data_dir)
     try:
-        led.set_meta(_lane_key(lane, "enabled"), "1")
-        led.set_meta(_lane_key(lane, "enabled_ts"),
-                     repr(time.time()))
+        _set_lane(led, lane, True)
         led.event("lane_enabled",
-                  "Real money turned ON for %s by typed confirmation."
-                  % lane, lane=lane)
+                  "Real money turned ON for %s." % lane, lane=lane)
     finally:
         led.close()
     return mode_state(data_dir)
@@ -143,32 +153,12 @@ def disable_lane(data_dir, lane):
         raise RealModeError("No such lane: %s" % lane)
     led = _ledger(data_dir)
     try:
-        led.set_meta(_lane_key(lane, "enabled"), "0")
+        _set_lane(led, lane, False)
         led.event("lane_disabled",
                   "Real money turned OFF for %s." % lane, lane=lane)
     finally:
         led.close()
     return mode_state(data_dir)
-
-
-def confirm_first_order(data_dir, lane, typed):
-    """The second typed gate, passed once per lane, at the person's
-    own pace -- the first real order cannot slip through on the
-    enable click alone."""
-    _require_windows()
-    lane = str(lane).lower()
-    if (typed or "").strip() != first_order_phrase(lane):
-        raise NeedsConfirmation(
-            "Before the first real order on %s, type exactly: %s"
-            % (lane, first_order_phrase(lane)))
-    led = _ledger(data_dir)
-    try:
-        led.set_meta(_lane_key(lane, "first_confirmed"), "1")
-        led.event("first_order_confirmed",
-                  "First real order on %s confirmed by typed phrase."
-                  % lane, lane=lane)
-    finally:
-        led.close()
 
 
 def set_halt(data_dir, on, reason=""):
@@ -189,8 +179,9 @@ def set_halt(data_dir, on, reason=""):
 
 def check_order_allowed(data_dir, lane):
     """Every gate a real order must pass, in one place, checked by
-    the execution choke point -- never only by a screen. Raises
-    RealModeError / NeedsConfirmation; returns the lane state."""
+    the execution choke point -- never only by a screen. The lane
+    must be on (the app's Paper/Real switch) and the halt must be
+    off. Raises RealModeError; returns the lane state."""
     _require_windows()
     lane = str(lane).lower()
     if lane not in LANES:
@@ -204,8 +195,4 @@ def check_order_allowed(data_dir, lane):
     if not row["enabled"]:
         raise RealModeError(
             "Real money is not on for %s. Paper only there." % lane)
-    if not row["first_order_confirmed"]:
-        raise NeedsConfirmation(
-            "The first real order on %s still needs its typed "
-            "confirmation: %s" % (lane, first_order_phrase(lane)))
     return row

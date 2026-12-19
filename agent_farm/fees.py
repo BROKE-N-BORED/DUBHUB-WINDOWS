@@ -128,22 +128,6 @@ def get_preset(preset_id, data_source=None, maker_pct=None,
     return out
 
 
-def preset_from_settings(farm, prefix, data_source=None):
-    """Configurable by setting: <prefix>_fee_preset names the
-    preset, <prefix>_maker_pct / <prefix>_taker_pct may type an
-    override. No preset typed means None -- never a default."""
-    preset_id = (farm.get_setting(prefix + "_fee_preset", "")
-                 or "").strip()
-    if not preset_id:
-        return None
-
-    def typed(key):
-        raw = (farm.get_setting(prefix + key, "") or "").strip()
-        return float(raw) if raw else None
-    return get_preset(preset_id, data_source,
-                      typed("_maker_pct"), typed("_taker_pct"))
-
-
 def fee_fraction(preset, kind):
     """Maker or taker fee as a fraction. Anything else refuses:
     a limit order is not automatically a maker order, so the

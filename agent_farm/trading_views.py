@@ -4,7 +4,6 @@ Dots and lines are cached pixmaps, rebuilt only when data changes."""
 from .timeutil import format_time as _local_time, local_datetime
 import math
 from datetime import datetime, timezone
-from zoneinfo import ZoneInfo
 from datetime import datetime
 
 from PySide6.QtCore import Qt, Signal

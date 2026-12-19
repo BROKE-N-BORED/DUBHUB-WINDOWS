@@ -1,6 +1,6 @@
 import json, tempfile, time, sys, unittest
 from pathlib import Path
-sys.path.insert(0, str(Path.home()/"workspace/agent-farm"))
+sys.path.insert(0, str(Path(__file__).parent.parent))
 from tests.proof_fixture import qualify_test_strategies
 from agent_farm.core import Farm
 from agent_farm.picks import MAIN_RULE

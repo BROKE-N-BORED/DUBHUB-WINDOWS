@@ -19,7 +19,7 @@ is also a new shadow variant proposal, never an edit to v1.  No
 model decides, sizes, approves or grades: an optional local model
 may only summarise facts already computed, after the proposal.
 """
-from .timeutil import day_bounds, local_date, local_datetime
+from .timeutil import day_bounds, local_date, local_datetime, saved_stamp, zone_abbrev
 from .platform_layer import lock_handle, unlock_handle
 import hashlib
 import json
@@ -345,7 +345,8 @@ def dreaming(trading, client=None, model="", now=None):
     lines = ["# Dreaming report", "",
              "Deterministic pass over the REAL dynamic book first. "
              "Nothing was changed. Local time %s."
-             % local_datetime(now).strftime("%Y-%m-%d %H:%M %Z"),
+             % (local_datetime(now).strftime("%Y-%m-%d %H:%M")
+                + " " + zone_abbrev(local_datetime(now))),
              "", "## The book, per lane and timeframe", ""]
     if not a["groups"]:
         lines.append("- No dynamic picks yet.")
@@ -468,7 +469,7 @@ def dreaming(trading, client=None, model="", now=None):
                  "No rule changes until you approve."
                  % (_lane_label(prop["lane"], prop["timeframe"]),
                     prop["parameter"], prop["value"]), str(path),
-                 local_datetime(now).strftime("%Y-%m-%d %H:%M:%S %Z")))
+                 saved_stamp(now)))
     trading.audit("dream", "Dreaming report written; proposal waits for "
                   "your click.", {"path": str(path),
                                       "fingerprint": fingerprint}, ts=now)
@@ -615,7 +616,7 @@ def append_transcript(path, text, now=None, max_bytes=1048576):
     now = time.time() if now is None else now
     path = Path(path)
     path.parent.mkdir(parents=True, exist_ok=True)
-    lock = open(str(path) + ".lock", "a+")
+    lock = open(str(path) + ".lock", "a+", encoding="utf-8")
     try:
         lock_handle(lock)
         if path.exists() and path.stat().st_size >= max_bytes:
@@ -624,7 +625,7 @@ def append_transcript(path, text, now=None, max_bytes=1048576):
                 "%s-%s%s" % (path.stem, stamp, path.suffix)))
         with open(path, "a", encoding="utf-8") as f:
             f.write("- %s %s\n" % (
-                local_datetime(now).strftime("%Y-%m-%d %H:%M:%S %Z"),
+                saved_stamp(now),
                 str(text).replace("\n", " ")))
     finally:
         unlock_handle(lock)

@@ -16,6 +16,9 @@ It proves, mechanically, over the actual source tree:
 5. No venue module contains a withdrawal/transfer endpoint string.
 6. ``realmode`` state changes are all Windows-gated (every public
    mutator calls ``_require_windows``).
+7. keyvault stores secrets only as DPAPI ciphertext.
+8. No typed unlock phrase exists anywhere in the package: the
+   Paper/Real switch in the app is the only real-mode control.
 
 Exit code 0 = every check passed. The output is the evidence.
 """
@@ -36,7 +39,7 @@ def check(name, ok, detail=""):
 
 
 def imports_of(path):
-    tree = ast.parse(path.read_text())
+    tree = ast.parse(path.read_text(encoding="utf-8"))
     out = set()
     for node in ast.walk(tree):
         if isinstance(node, ast.ImportFrom):
@@ -58,7 +61,7 @@ check("venue-clients-only-imported-by-realexec", not offenders,
       str(offenders))
 
 # 2. gate order inside realexec.place_real_order
-src = (PKG / "realexec.py").read_text()
+src = (PKG / "realexec.py").read_text(encoding="utf-8")
 tree = ast.parse(src)
 fn = next(n for n in ast.walk(tree)
           if isinstance(n, ast.FunctionDef)
@@ -94,7 +97,7 @@ check("paper-modules-import-no-real-path", not paper_offenders,
       str(paper_offenders))
 
 # 4. phone deck: no real-mode surface at all
-deck = (PKG / "phone_deck.py").read_text()
+deck = (PKG / "phone_deck.py").read_text(encoding="utf-8")
 bad_words = [w for w in ("realexec", "venue_", "place_real_order",
                          "keyvault", "realmode", "/order", "/real")
              if w in deck]
@@ -113,36 +116,48 @@ check("phone-deck-routes-are-the-paper-four",
 withdraw_hits = []
 for name in ("venue_kalshi.py", "venue_coins.py",
              "venue_polymarket.py", "realexec.py"):
-    text = (PKG / name).read_text()
+    text = (PKG / name).read_text(encoding="utf-8")
     for pattern in ('"/withdraw', "'/withdraw", "withdraw_funds(",
                     "create_withdrawal", "payments/send",
                     "def withdraw", ".withdraw("):
         if pattern in text:
             withdraw_hits.append((name, pattern))
-coins = (PKG / "venue_coins.py").read_text()
+coins = (PKG / "venue_coins.py").read_text(encoding="utf-8")
 check("no-withdrawal-endpoints",
       not withdraw_hits and "enableWithdrawals" in coins
       and "can_transfer" in coins,
       str(withdraw_hits))
 
 # 6. realmode mutators are Windows-gated
-rm = ast.parse((PKG / "realmode.py").read_text())
-mutators = {"enable_lane", "disable_lane", "confirm_first_order",
+rm = ast.parse((PKG / "realmode.py").read_text(encoding="utf-8"))
+mutators = {"enable_lane", "disable_lane", "set_app_mode",
             "set_halt", "check_order_allowed"}
 ungated = []
 for node in ast.walk(rm):
     if isinstance(node, ast.FunctionDef) and node.name in mutators:
-        seg = ast.get_source_segment((PKG / "realmode.py").read_text(),
+        seg = ast.get_source_segment((PKG / "realmode.py").read_text(encoding="utf-8"),
                                      node)
         if "_require_windows" not in seg:
             ungated.append(node.name)
 check("realmode-mutators-windows-gated", not ungated, str(ungated))
 
 # 7. keyvault stores no plaintext: put() must route through _protect
-kv = (PKG / "keyvault.py").read_text()
+kv = (PKG / "keyvault.py").read_text(encoding="utf-8")
 check("keyvault-encrypts-before-store",
       "_protect(bytes(secret))" in kv and "DPAPI" in kv
       and "CryptProtectData" in kv)
+
+# 8. no typed unlock phrases anywhere in the package sources: the
+# top Paper/Real switch is the only real-mode control.
+phrase_hits = []
+for path in sorted(PKG.glob("*.py")):
+    text = path.read_text(encoding="utf-8")
+    for token in ("ENABLE REAL", "FIRST REAL ORDER",
+                  "NeedsConfirmation", "confirm_first_order",
+                  "enable_phrase", "first_order_phrase"):
+        if token in text:
+            phrase_hits.append((path.name, token))
+check("no-typed-unlock-phrases", not phrase_hits, str(phrase_hits))
 
 print()
 if failures:

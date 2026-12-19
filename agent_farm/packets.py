@@ -78,7 +78,7 @@ def ensure_packets(farm):
     if not os.path.exists(_DATA_PATH):
         return have
     try:
-        with open(_DATA_PATH) as fh:
+        with open(_DATA_PATH, encoding="utf-8") as fh:
             payload = json.load(fh)
     except Exception:
         return have

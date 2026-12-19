@@ -145,6 +145,48 @@ PROB_BAND = (0.12, 0.88)
 VOL_ROBUST = 0.20          # edge must survive vol moved this much
 TRADE_MAX_SPREAD = 0.05
 TRADE_MIN_LIQUIDITY = 10000.0
+# The strategy gates above (EDGE_BAR, PROB_BAND, VOL_ROBUST, the
+# liquidity floors, one trade per coin) are PRIORS now: the edge
+# analyst (edge.py) owns them and moves them from graded evidence.
+# The constants stay as the starting values and the fallback when
+# nothing has been learned yet. TRADE_MIN_LIQUIDITY is recorded as a
+# prior the analyst owns but does not move -- no live gate reads it
+# today (the trade path enforces the scan floor); the registry row
+# likewise keeps the priors, as the immutable declared starting
+# point, while edge_params holds the live learned values.
+
+
+def _learned(farm, param):
+    from . import edge as _edge
+    value = _edge.value_for(farm, "polymarket", "main", param)
+    return value
+
+
+def _edge_bar(farm):
+    value = _learned(farm, "edge_bar")
+    return EDGE_BAR if value is None else float(value)
+
+
+def _prob_band(farm):
+    lo = _learned(farm, "prob_band_lo")
+    hi = _learned(farm, "prob_band_hi")
+    return (PROB_BAND[0] if lo is None else float(lo),
+            PROB_BAND[1] if hi is None else float(hi))
+
+
+def _vol_robust(farm):
+    value = _learned(farm, "vol_robust")
+    return VOL_ROBUST if value is None else float(value)
+
+
+def _scan_liquidity(farm):
+    value = _learned(farm, "scan_liquidity")
+    return MIN_LIQUIDITY if value is None else float(value)
+
+
+def _max_open_per_coin(farm):
+    value = _learned(farm, "max_open_per_coin")
+    return 1 if value is None else int(value)
 # you, 2026-12-16: a binary ending days later is not his
 # design, and the fix must not break the lane. New directional
 # paper only enters in the final 12-24 hours. The 24-hour end
@@ -992,23 +1034,56 @@ class PolymarketLane:
                 "none were made."))
             return result
         before = self._request_count()
-        stopped = [""]
+        stopped = [""]      # a rate limit, or the core page failing
+        no_more = [False]   # this check's request room is spent
+        fail = ["", ""]     # how the last refused/failed call went
+        notes = []          # partial trouble, not a dead lane
         cache = {}
 
         def remaining():
             return int(max_requests) - (self._request_count() - before)
 
-        def fetch(call):
-            """One request; a pause/budget/deadline stops the rest."""
-            if stopped[0] or remaining() < 1:
+        def fetch(call, core=False):
+            """One request, with failure kinds kept apart (2026-12-19).
+
+            A rate limit stops the whole check and the cycle is not
+            ok: the provider said stop, and the timed pause stands.
+            A budget or deadline refusal is this check's own
+            scheduling, not a lane failure: it ends network work for
+            this check and is noted, but work already saved still
+            counts as a completed check. A network error on a
+            non-core request (the closed-market lookup, a position
+            book, a tail book) skips that item and is noted; only
+            the core discovery page failing fails the check. Before
+            this split, any one of these poisoned the whole cycle,
+            so on a slow connection the lane did its core work for
+            hours while its last-success time never moved.
+            """
+            if stopped[0] or no_more[0] or remaining() < 1:
+                if not fail[0] and not stopped[0]:
+                    fail[0] = "budget"
+                    fail[1] = ("This check's Polymarket request room "
+                               "ran out; the rest is next check's "
+                               "work.")
                 return None, False
             try:
                 return call(), True
             except PublicDataError as e:
-                stopped[0] = str(e)
-                result["status"] = ("paused" if e.rate_limited
-                                    else "budget" if e.budget
-                                    else "error")
+                if e.rate_limited:
+                    stopped[0] = str(e)
+                    result["status"] = "paused"
+                    fail[0], fail[1] = "paused", str(e)
+                elif e.budget:
+                    no_more[0] = True
+                    fail[0], fail[1] = "budget", str(e)
+                    notes.append(str(e))
+                elif core:
+                    stopped[0] = str(e)
+                    result["status"] = "error"
+                    fail[0], fail[1] = "error", str(e)
+                else:
+                    fail[0], fail[1] = "error", str(e)
+                    notes.append(str(e))
             except urllib.error.HTTPError as e:
                 return ("http", e.code), False
             return None, False
@@ -1133,7 +1208,8 @@ class PolymarketLane:
                     if really_stopped else
                     "A Kalshi trade had this minute, so new-market "
                     "discovery yields and stays due.")
-                + ((" " + stopped[0]) if stopped[0] else ""))
+                + ((" " + (stopped[0] or " ".join(notes)))
+                   if stopped[0] or notes else ""))
             self._heartbeat(result["status"], result["text"],
                             {"books": result["books"],
                              "requests": result["requests"]},
@@ -1141,16 +1217,27 @@ class PolymarketLane:
                             advance=really_stopped)
             return result
         page, ok = fetch(lambda: self.client.markets(
-            market_limit, deadline_ts))
+            market_limit, deadline_ts), core=True)
         if not ok or not isinstance(page, list):
             result["requests"] = self._request_count() - before
             if not result["status"]:
-                result["status"] = "error"
-                stopped[0] = ("Polymarket answered HTTP %s. No retry "
-                              "was made; the next scheduled check "
-                              "tries again."
-                              % (page[1] if isinstance(page, tuple)
-                                 else "nothing"))
+                if isinstance(page, tuple):
+                    result["status"] = "error"
+                    stopped[0] = (
+                        "Polymarket answered HTTP %s. No retry was "
+                        "made; the next scheduled check tries again."
+                        % page[1])
+                elif fail[0] == "budget" or no_more[0]:
+                    result["status"] = "budget"
+                    stopped[0] = fail[1] if fail[0] == "budget" else (
+                        "This check's Polymarket request room ran "
+                        "out before the market page; the rest is "
+                        "next check's work.")
+                else:
+                    result["status"] = "error"
+                    stopped[0] = fail[1] or (
+                        "Polymarket did not answer. No retry was "
+                        "made; the next scheduled check tries again.")
             result.update(text=stopped[0],
                           paused_until=self.client.paused_until()
                           or None)
@@ -1183,12 +1270,16 @@ class PolymarketLane:
         result.update(markets=len(merged), clean=len(clean),
                       skipped=len(skipped))
         busy = set()
+        counts = {}
         for pick in self._paper_rows():
             signal = self.farm.one(
                 "SELECT asset FROM polymarket_signals WHERE id=?",
                 (pick["external_id"],))
             if signal:
-                busy.add(signal["asset"])
+                counts[signal["asset"]] = \
+                    counts.get(signal["asset"], 0) + 1
+        open_limit = _max_open_per_coin(self.farm)
+        busy = {asset for asset, n in counts.items() if n >= open_limit}
         cands = [c for c in (self._evaluate(r, now, cache, busy)
                              for r in clean + skipped) if c]
         self._save_candidates(cands, now)
@@ -1196,8 +1287,10 @@ class PolymarketLane:
         ranked = sorted(
             [c for c in cands if c.get("edge") is not None],
             key=lambda c: (c["verdict"] == "candidate",
-                           PROB_BAND[0] <= (c["model_prob"] or 0)
-                           <= PROB_BAND[1], c["edge"]), reverse=True)
+                           _prob_band(self.farm)[0]
+                           <= (c["model_prob"] or 0)
+                           <= _prob_band(self.farm)[1],
+                           c["edge"]), reverse=True)
         if ranked:
             paper["best"] = {k: ranked[0].get(k) for k in (
                 "market_id", "question", "side", "model_prob", "ask",
@@ -1329,6 +1422,7 @@ class PolymarketLane:
         result["requests"] = self._request_count() - before
         result["paused_until"] = self.client.paused_until() or None
         result["ok"] = not result["status"] and not stopped[0]
+        result["notes"] = notes
         if not result["status"]:
             result["status"] = "ok"
         if paper["created"] or paper["filled"]:
@@ -1354,7 +1448,8 @@ class PolymarketLane:
             "with reasons, %d order books, %d requests. %s%s"
             % (result["markets"], result["clean"], result["skipped"],
                result["books"], result["requests"], money,
-               (" " + stopped[0]) if stopped[0] else ""))
+               (" " + (stopped[0] or " ".join(notes)))
+               if stopped[0] or notes else ""))
         self._heartbeat(result["status"], result["text"],
                         {k: result[k] for k in (
                             "markets", "clean", "skipped", "books",
@@ -1498,6 +1593,11 @@ class PolymarketLane:
         parsed = parse_crypto_market(row.get("question"))
         if not parsed:
             return None
+        # The learned gates, owned by the edge analyst (edge.py);
+        # the module constants are only their priors.
+        bar = _edge_bar(self.farm)
+        band = _prob_band(self.farm)
+        vol_robust = _vol_robust(self.farm)
         reasons = []
         if not row.get("clean"):
             reasons += list(row.get("skip_reasons") or ["not clean"])
@@ -1545,24 +1645,24 @@ class PolymarketLane:
                                             row.get("fee_rate")))
         edge = self._edge(prob, price, row.get("fee_rate"))
         robust = []
-        for factor in (1.0 - VOL_ROBUST, 1.0 + VOL_ROBUST):
+        for factor in (1.0 - vol_robust, 1.0 + vol_robust):
             moved = model_probability(
                 parsed["kind"], spot, strike,
                 coin["vol_daily"] * factor, max(days, 0.01))
             robust.append(moved if side == "yes" else 1.0 - moved)
         robust_edge = self._edge(min(robust), price,
                                  row.get("fee_rate"))
-        if not PROB_BAND[0] <= prob <= PROB_BAND[1]:
+        if not band[0] <= prob <= band[1]:
             reasons.append("model %.1f%% is outside the %.0f-%.0f%% "
                            "band where the model is trusted"
-                           % ((prob * 100, PROB_BAND[0] * 100,
-                               PROB_BAND[1] * 100)))
-        if edge < EDGE_BAR:
+                           % ((prob * 100, band[0] * 100,
+                               band[1] * 100)))
+        if edge < bar:
             reasons.append("edge %.1fc after fees is under the %.0fc "
-                           "bar" % (edge * 100, EDGE_BAR * 100))
+                           "bar" % (edge * 100, bar * 100))
         if robust_edge <= 0:
             reasons.append("edge dies with volatility moved %.0f%% "
-                           "(%.1fc)" % (VOL_ROBUST * 100,
+                           "(%.1fc)" % (vol_robust * 100,
                                         robust_edge * 100))
         cand.update(side=side, model_prob=prob, ask=price, edge=edge,
                     robust_edge=robust_edge, yes_prob=yes,
@@ -1662,14 +1762,21 @@ class PolymarketLane:
         edge = self._edge(prob_used, ask, row["fee_rate"])
         spread = (ask - book["best_bid"]
                   if book.get("best_bid") is not None else None)
-        if edge < EDGE_BAR:
-            return None, ("on the real book: model %.1f%%, ask %.1fc, "
-                          "edge %.1fc after fees%s -- no trade"
-                          % (cand["model_prob"] * 100, ask * 100,
-                             edge * 100,
-                             ", spread %.1fc" % (spread * 100)
-                             if (spread or 0) > TRADE_MAX_SPREAD
-                             else ""))
+        if edge < _edge_bar(self.farm):
+            why = ("on the real book: model %.1f%%, ask %.1fc, "
+                   "edge %.1fc after fees%s -- no trade"
+                   % (cand["model_prob"] * 100, ask * 100,
+                      edge * 100,
+                      ", spread %.1fc" % (spread * 100)
+                      if (spread or 0) > TRADE_MAX_SPREAD
+                      else ""))
+            if (band or {}).get("steering", {}).get("verdict") \
+                    == "pulled":
+                # The record says why the gap was not trusted:
+                # steering pulled the chance to the price, so
+                # there was no edge to take (accuracy.py).
+                why += " " + (band.get("plain") or "")
+            return None, why
         fee_share = (row["fee_rate"] or 0.0) * ask * (1.0 - ask)
         cost = ask + fee_share
         allowance = float(self._picks().effective_limits()
@@ -1751,7 +1858,7 @@ class PolymarketLane:
             max_loss_dollars=capacity, loss_policy="full_stake",
             quantity=qty, fee_rate=row["fee_rate"],
             fee_exponent=row.get("fee_exponent"), edge=edge,
-            base_edge_bar=EDGE_BAR, model_prob=prob_used,
+            base_edge_bar=_edge_bar(self.farm), model_prob=prob_used,
             claimed_fee_dollars=fee, fee_kind="taker",
             source="polymarket-clob-book",
             invalidation="the market resolves; sized at full stake, "
@@ -1815,15 +1922,18 @@ class PolymarketLane:
             except Exception:
                 risk_numbers = {}
         bar = (alloc.get("numbers") or {}).get("judged_edge_bar")
-        bar = EDGE_BAR if bar is None else float(bar)
+        bar = _edge_bar(self.farm) if bar is None else float(bar)
+        band = _prob_band(self.farm)
         limits = picks.effective_limits()
         spot_age = None if spot_ts is None else now - spot_ts
         signal_age = now - float(signal.get("ts") or now)
-        busy = self.farm.one(
+        busy_rows = self.farm.q(
             "SELECT p.id FROM dynamic_picks p "
             "JOIN polymarket_signals s ON s.id=p.external_id "
             "WHERE p.lane='polymarket' AND p.state IN ('pending',"
             "'open') AND s.asset=?", (signal.get("asset"),))
+        busy = (busy_rows[0] if len(busy_rows)
+                >= _max_open_per_coin(self.farm) else None)
         from .control import entries_held
         checks = [
             ("Coordinator",
@@ -1895,15 +2005,15 @@ class PolymarketLane:
              {"timeframe": "crypto-threshold", "days_left": days,
               "end_ts": end_ts}),
             ("Analyst/Fair Value",
-             prob is not None and PROB_BAND[0] <= prob <= PROB_BAND[1]
+             prob is not None and band[0] <= prob <= band[1]
              and saved.get("spot") is not None
              and signal.get("strike") is not None
              and fnum(signal.get("vol_daily")) is not None,
              "Lognormal model chance %.1f%% from the saved spot, "
              "strike and 60 closed daily bars, inside the "
              "%.0f-%.0f%% band where the model is trusted."
-             % ((prob or 0) * 100, PROB_BAND[0] * 100,
-                PROB_BAND[1] * 100),
+             % ((prob or 0) * 100, band[0] * 100,
+                band[1] * 100),
              "No model chance, or it sits outside the trusted "
              "band; nothing guessed.",
              {"model_prob": prob, "price": ask,
@@ -1927,7 +2037,8 @@ class PolymarketLane:
              "Edge after the market's own fee %.2f cents clears "
              "the %.2f-cent bar and survives volatility moved "
              "%.0f%% either way (%.2f cents)."
-             % ((edge or 0) * 100, bar * 100, VOL_ROBUST * 100,
+             % ((edge or 0) * 100, bar * 100,
+                _vol_robust(self.farm) * 100,
                 float(saved.get("robust_edge") or 0) * 100),
              "Edge after fees is under the bar, or dies with "
              "volatility moved.",
@@ -1940,7 +2051,7 @@ class PolymarketLane:
                  saved.get("min_order_size") or 1)
              and snap is not None
              and fnum(snap.get("liquidity")) is not None
-             and float(snap["liquidity"]) >= MIN_LIQUIDITY
+             and float(snap["liquidity"]) >= _scan_liquidity(self.farm)
              and fnum(saved.get("book_spread")) is not None
              and float(saved["book_spread"]) <= MAX_SPREAD,
              "The market's own taker fee is verified ($%.4f at "
@@ -2271,8 +2382,9 @@ class PolymarketLane:
             return None if yes is None else (
                 yes if signal["side"] == "yes" else 1.0 - yes)
         prob = chance(coin["vol_daily"])
+        vol_robust = _vol_robust(self.farm)
         moved = [chance(coin["vol_daily"] * factor)
-                 for factor in (1.0 - VOL_ROBUST, 1.0 + VOL_ROBUST)]
+                 for factor in (1.0 - vol_robust, 1.0 + vol_robust)]
         if prob is None or None in moved:
             self._no_fill(pick, "No fill: the model cannot price "
                           "this market at the fill book. No fake "
@@ -2286,13 +2398,14 @@ class PolymarketLane:
         dollars = float(pick["dollars"] or 0.0)
         _saved = json.loads(pick.get("numbers") or "{}")
         bar = _saved.get("judged_edge_bar")
-        bar = EDGE_BAR if bar is None else float(bar)
+        bar = _edge_bar(self.farm) if bar is None else float(bar)
+        band = _prob_band(self.farm)
         qty = 0; spent = fees = 0.0; levels = []
         for ask, depth in asks:
             if self._edge(prob, ask, signal["fee_rate"]) < bar \
                     or self._edge(robust, ask,
                                   signal["fee_rate"]) <= 0 \
-                    or not PROB_BAND[0] <= prob <= PROB_BAND[1]:
+                    or not band[0] <= prob <= band[1]:
                 break
             share = ask + (signal["fee_rate"] or 0.0) * ask * (1 - ask)
             take = int(min(depth, (dollars - spent) / share)) \
@@ -2326,7 +2439,7 @@ class PolymarketLane:
                    % (self._edge(prob, best, signal["fee_rate"]) * 100,
                       self._edge(robust, best,
                                  signal["fee_rate"]) * 100,
-                      VOL_ROBUST * 100),
+                      vol_robust * 100),
                    bar * 100), now,
                 {"days": days, "model_prob_at_fill": prob,
                  "robust_prob_at_fill": robust, "best_ask": best,
@@ -2573,8 +2686,10 @@ class PolymarketLane:
         ranked = sorted(
             [c for c in cands if c.get("edge") is not None],
             key=lambda c: (c["verdict"] == "candidate",
-                           PROB_BAND[0] <= (c["model_prob"] or 0)
-                           <= PROB_BAND[1], c["edge"]), reverse=True)
+                           _prob_band(self.farm)[0]
+                           <= (c["model_prob"] or 0)
+                           <= _prob_band(self.farm)[1],
+                           c["edge"]), reverse=True)
         best = ranked[0] if ranked else None
         paper_on = self._paper_enabled()
         capital = round(sum(t["dollars"] or 0.0

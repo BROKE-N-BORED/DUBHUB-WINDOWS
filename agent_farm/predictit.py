@@ -25,6 +25,8 @@ import time
 import urllib.request
 from datetime import datetime, timezone
 
+from . import https_ctx
+
 ALL_URL = "https://www.predictit.org/api/marketdata/all/"
 PLATFORM = "predictit"
 
@@ -34,7 +36,7 @@ def _urllib_get_json(url, timeout=15):
     req = urllib.request.Request(url, headers={
         "User-Agent": "Agent-Farm/1.3 (read-only public data)",
         "Accept": "application/json"})
-    with urllib.request.urlopen(req, timeout=timeout) as r:
+    with https_ctx.urlopen(req, timeout=timeout) as r:
         return json.loads(r.read().decode("utf-8"))
 
 

@@ -9,11 +9,11 @@
 
 [Setup]
 AppName=DUBHUB
-AppVersion=2.2.0
+AppVersion=2.4.1
 AppPublisher=Broke n' Bored Studio
 DefaultDirName={localappdata}\Programs\DUBHUB
 PrivilegesRequired=lowest
-OutputBaseFilename=DUBHUB-Setup-v2.2.0
+OutputBaseFilename=DUBHUB-Setup-v2.4.1
 SetupIconFile=icon.ico
 UninstallDisplayIcon={app}\icon.ico
 Compression=lzma2

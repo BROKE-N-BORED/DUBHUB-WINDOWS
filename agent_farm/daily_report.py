@@ -25,7 +25,7 @@ Honest edges, stated here and in the words you reads:
   read and an older day's cannot. An older report says so instead of
   rebuilding a day nobody saved.
 """
-from .timeutil import day_bounds, format_time as _local_time, local_date, local_datetime, parse_saved_time
+from .timeutil import clock_text, day_bounds, format_time as _local_time, local_date, local_datetime, parse_saved_time, zone_abbrev
 import json
 import re
 import time
@@ -213,9 +213,11 @@ def _problems(farm, start, end, now, is_today, audit):
     for g in gaps_saved:
         lines.append("%s gap from %s%s." % (
             BEAT_LABELS.get(g["lane"], str(g["lane"]).replace("-", " ").title()),
-            local_datetime(g["start_ts"]).strftime("%-I:%M %p %Z"),
+            clock_text(local_datetime(g["start_ts"]), with_zone=True),
             " to " + local_datetime(g["end_ts"]).strftime(
-                "%I:%M %p %Z") if g.get("end_ts") else " (still open)"))
+                "%I:%M %p") + " " + zone_abbrev(
+                    local_datetime(g["end_ts"]))
+            if g.get("end_ts") else " (still open)"))
     if not is_today:
         if not gaps_saved:
             lines.append("No saved lane gaps for that day (the gap "
@@ -245,7 +247,9 @@ def _problems(farm, start, end, now, is_today, audit):
         if resume:
             detail = re.sub(r"until [^.;]+", "until " +
                             local_datetime(resume).strftime(
-                                "%I:%M %p %Z"), detail, count=1)
+                                "%I:%M %p") + " " + zone_abbrev(
+                                    local_datetime(resume)),
+                            detail, count=1)
         if not b.get("last_check"):
             never.append(label)
         elif status in ("error", "gap", "paused", "stopped", "off") \

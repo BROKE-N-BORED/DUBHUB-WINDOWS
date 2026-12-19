@@ -60,7 +60,6 @@ COINS = [("BTC", "XBTUSD"), ("ETH", "ETHUSD"), ("SOL", "SOLUSD"),
          ("AVAX", "AVAXUSD"), ("LINK", "LINKUSD"), ("LTC", "LTCUSD"),
          ("BCH", "BCHUSD")]
 HOUR = 3600
-FRESH_SECONDS = 600       # a scan older than this cannot open anything
 MIN_CANDLES = 120         # 5 days of hourly candles, a hard gate
 GRID_LOTS = 4             # at most four equal lots, plus a cash reserve
 GRID_MIN_LOTS = 2         # one resting level is not a grid
@@ -72,7 +71,15 @@ MIN_LOT_MONEY = 10.0      # the engine's minimum notional for one buy
 # never refetches every coin at every speed.
 CONTINUOUS_SCAN_SECONDS = 300
 CONTINUOUS_UPDATE_SECONDS = 60
-CANDIDATE_COOLDOWN_SECONDS = 3600
+# Freshness and dedupe are stated in cycles of the lane's own
+# scan cadence, not as independent numbers somebody set: a scan
+# stays fresh for exactly two scan cycles (the cycle that made
+# it plus one missed cycle), and an unchanged refused candidate
+# rests twelve cycles -- its dedupe key already re-opens the
+# moment any measured input moves, so the rest only ever
+# applies to a literally identical refusal.
+FRESH_SECONDS = 2 * CONTINUOUS_SCAN_SECONDS
+CANDIDATE_COOLDOWN_SECONDS = 12 * CONTINUOUS_SCAN_SECONDS
 SPOT_PAUSE_SECONDS = (900, 1800, 3600)   # escalating, then capped
 TIMEFRAMES = {60: "1 minute", 300: "5 minutes", 900: "15 minutes",
               3600: "1 hour"}
@@ -444,9 +451,12 @@ def make_campaign(product, strategy, cfg, scan, started):
                      for i in range(n)]
     else:
         d = scan["detail"]
+        entry_offset = cfg.get("entry_atr_offset")
+        entry_offset = 0.5 if entry_offset is None \
+            else float(entry_offset)   # PRIOR 0.5 ATR when unlearned
         c["params"].update(
-            entry_limit=min(d["ema20"] + 0.5 * atr,
-                            d["swing_high"] - 0.5 * atr),
+            entry_limit=min(d["ema20"] + entry_offset * atr,
+                            d["swing_high"] - entry_offset * atr),
             invalidation=d["ema50"] - atr, peak=None, trail=None,
             partial_done=False, entered=False)
         c["lots"] = [{"level": c["params"]["entry_limit"], "money": deploy,
@@ -768,7 +778,7 @@ class SpotLanes:
         out = {k: fnum(self.farm.get_setting("spot_" + k, ""))
                for k in SPOT_FIELDS}
         out["loss_policy"] = self.farm.get_setting("spot_loss_policy", "")
-        out["vault_pct"] = chosen_vault_pct(self.farm)
+        out["vault_pct"] = chosen_vault_pct(self.farm, "coins")
         return out
 
     def save_settings(self, values):
@@ -907,12 +917,18 @@ class SpotLanes:
             reasons.append("not enough history")
         if candles and now - (candles[-1]["ts"] + HOUR) > 2 * HOUR:
             reasons.append("stale candles")
-        if volume_usd < 1_000_000:
+        # The scan gates are learned values owned by the edge
+        # analyst (edge.py); the literals they replace are priors.
+        from . import edge as _edge
+        gates = _edge.params_for(self.farm, "coins", "spot",
+                                 create=False)
+        if volume_usd < gates["scan_min_volume"]:
             reasons.append("thin 24h volume")
-        if spread > 0.5:
+        if spread > gates["scan_max_spread_pct"]:
             reasons.append("wide spread")
         atr_pct = d["atr_pct"] or 0
-        if not 0.03 <= atr_pct <= 3.0:
+        if not gates["scan_atr_lo_pct"] <= atr_pct \
+                <= gates["scan_atr_hi_pct"]:
             reasons.append("volatility outside band")
         spacing, grid_ok = None, False
         if cfg.get("fee_pct") is None or cfg.get("max_spacing_pct") is None \
@@ -1021,7 +1037,7 @@ class SpotLanes:
                            "ORDER BY id DESC", (SPOT_BOOK,))
         for r in rows:
             r["params"], r["lots"] = json.loads(r["params"]), json.loads(r["lots"])
-            (r["params"].get("cfg") or {})["vault_pct"] = chosen_vault_pct(self.farm)
+            (r["params"].get("cfg") or {})["vault_pct"] = chosen_vault_pct(self.farm, "coins")
         return rows
 
     def _store(self, c):
@@ -1187,12 +1203,17 @@ class SpotLanes:
         # clock on this path: it is already 2.5 of this scan's own
         # hourly ATR, inside the goal/drawdown/time boundary.
         from .picks import COIN_SETUP_MOVE_SHARE, coin_horizon_plan
+        from . import edge as _edge
+        learned = _edge.params_for(self.farm, "coins", "spot",
+                                   create=False)
         horizon = None
         if len(supplied) < 3 or cfg["days"] <= 0:
             horizon = coin_horizon_plan(
                 HOUR, scan.get("atr_pct"), costs / 100.0,
                 atr_seconds=HOUR,
-                max_seconds=typed["days"] * 86400)
+                max_seconds=typed["days"] * 86400,
+                setup_share=learned["setup_move_share"],
+                stop_atr=learned["stop_atr"])
             if not horizon:
                 return refuse(
                     "Refused: %s has no measured hourly move, so no "
@@ -1210,9 +1231,9 @@ class SpotLanes:
         # four- or sixteen-hour hold look like it clears fees.
         limit = cfg["days"] * 86400
         move = (horizon["setup_move_pct"] if horizon else
-                COIN_SETUP_MOVE_SHARE * (scan.get("atr_pct") or 0.0)
+                learned["setup_move_share"] * (scan.get("atr_pct") or 0.0)
                 * math.sqrt(limit / HOUR))
-        if spread > 0.5 or move - costs <= 0:
+        if spread > learned["scan_max_spread_pct"] or move - costs <= 0:
             return refuse(
                 "Fresh recheck refused %s: %.3f%% setup move over "
                 "its own %.1f-hour limit against %.3f%% verified "
@@ -1222,6 +1243,7 @@ class SpotLanes:
                 "free."
                 % (product, move, limit / 3600.0, costs,
                    fees["taker"] * 100, fees["maker"] * 100, spread))
+        cfg["entry_atr_offset"] = learned["entry_atr_offset"]
         c = make_campaign(product, strategy, cfg, scan, now)
         c["params"]["strategy_variant_id"] = variant
         if horizon:

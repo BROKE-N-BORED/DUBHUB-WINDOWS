@@ -21,7 +21,7 @@ AMBER = QColor(255, 190, 84)
 RED = QColor(255, 110, 96)
 
 STYLE = """
-QWidget { background:transparent; color:#eef4e7; font-size:13px; }
+QWidget { background:transparent; color:#eef4e7; font-size:16px; }
 QMainWindow, QSplitter, QTabWidget, QTabWidget::pane, QStatusBar {
   background:transparent; border:0; }
 QSplitter::handle { background:transparent; width:10px; }
@@ -110,7 +110,7 @@ QListWidget::item:selected { background:rgba(38,140,124,185); color:#ffffff; }
 QComboBox::drop-down { border:0; width:22px; }
 QComboBox QAbstractItemView { background:#0c1a17; color:#eef4e7;
   selection-background-color:#175e54; }
-QLabel#title { font-size:19px; font-weight:bold; color:#f2f7e9; }
+QLabel#title { font-size:24px; font-weight:bold; color:#f2f7e9; }
 QLabel#wordmark { font-size:21px; font-weight:bold; color:#f5f9ec; }
 QLabel#hint { color:#b9cbb6; }
 QLabel#activity { color:#a9e8cf; padding-right:10px; }
@@ -133,13 +133,14 @@ QFrame#next {
     stop:0 rgba(34,36,22,244), stop:0.5 rgba(14,28,24,244),
     stop:1 rgba(7,20,18,248));
   border:1px solid rgba(255,207,125,165); border-radius:14px; }
-QLabel#cardTitle { font-size:15px; font-weight:bold; color:#f2f7e9; }
+QLabel#cardTitle { font-size:20px; font-weight:bold; color:#f2f7e9; }
 QLabel#guide { color:#d8e8d2; }
 QLabel#evidence { color:#a9e8cf; }
 QLabel#plainBig { font-size:30px; font-weight:bold; color:#f5f9ec; }
 QLabel#plainNumber { font-size:24px; font-weight:bold; color:#f5f9ec; }
-QLabel#plainLabel { font-size:13px; font-weight:bold; color:#a9e8cf; }
-QLabel#plainText { font-size:16px; color:#e6f0df; }
+QLabel#plainLabel { font-size:15px; font-weight:bold; color:#a9e8cf; }
+QLabel#plainText { font-size:19px; color:#e6f0df; }
+QLabel#accountMoney { font-size:27px; font-weight:bold; color:#f5f9ec; }
 QScrollArea { background:transparent; border:0; }
 QScrollArea > QWidget > QWidget { background:transparent; }
 QProgressBar { background:rgba(4,14,15,190); color:#eef4e7;
@@ -158,6 +159,15 @@ QCheckBox::indicator:checked { background:#2fae93;
 QPushButton#send:disabled {
   background:rgba(20,42,42,170); color:rgba(220,235,220,120);
   border:1px solid rgba(170,240,220,45); }
+QPushButton#modeSwitch {
+  font-size:14px; font-weight:bold; color:#eafff3;
+  padding:6px 16px; border-radius:13px;
+  border:1px solid rgba(170,250,228,170); }
+QPushButton#modeSwitch:checked {
+  background:qlineargradient(x1:0,y1:0,x2:0,y2:1,
+    stop:0 rgba(255,120,100,235), stop:0.5 rgba(196,30,30,240),
+    stop:1 rgba(120,8,8,245));
+  color:#ffffff; border:2px solid rgba(255,150,130,255); }
 
 /* DUBHUB home: four screens, one stop, trade cards. */
 QPushButton#nav { padding:7px 20px; border-radius:12px; font-size:14px; }
@@ -207,6 +217,71 @@ QFrame#tradeCard {
   border:1px solid rgba(150,240,218,60); border-radius:12px; }
 """
 
+# Real-money mode: the same glass, shifted red end to end. Appended
+# after STYLE so every rule here wins over its paper twin -- the
+# whole app changes color when the top switch flips to Real, so the
+# mode is unmistakable at a glance, before a single word is read.
+REAL_STYLE = """
+QMenu, QDialog, QMessageBox, QInputDialog { background:#3d0605; }
+QMenu::item:selected { background:rgba(255,90,70,60); }
+QTabBar::tab:selected {
+  background:qlineargradient(x1:0,y1:0,x2:0,y2:1,
+    stop:0 rgba(255,190,170,105), stop:0.4 rgba(150,34,26,190),
+    stop:1 rgba(66,8,6,215));
+  border:1px solid rgba(255,150,130,200); }
+QTreeWidget, QTableWidget, QPlainTextEdit, QTextBrowser, QListWidget {
+  alternate-background-color:rgba(255,120,95,18);
+  border:1px solid rgba(255,150,130,80);
+  selection-background-color:rgba(170,34,26,185); }
+QHeaderView::section {
+  background:qlineargradient(x1:0,y1:0,x2:0,y2:1,
+    stop:0 rgba(255,190,170,58), stop:1 rgba(74,14,10,170));
+  border-bottom:1px solid rgba(255,150,130,110); }
+QPushButton {
+  background:qlineargradient(x1:0,y1:0,x2:0,y2:1,
+    stop:0 rgba(255,225,215,80), stop:0.42 rgba(110,40,34,165),
+    stop:0.55 rgba(66,18,16,190), stop:1 rgba(40,8,8,205));
+  border:1px solid rgba(255,170,150,140);
+  border-top:1px solid rgba(255,240,230,190); }
+QPushButton:hover { border-color:rgba(255,190,170,210); }
+QPushButton#nav:checked {
+  background:qlineargradient(x1:0,y1:0,x2:0,y2:1,
+    stop:0 rgba(255,200,185,130), stop:0.4 rgba(170,40,30,205),
+    stop:1 rgba(80,10,8,225));
+  border:1px solid rgba(255,160,140,220); }
+QLineEdit:focus, QComboBox:focus, QPlainTextEdit:focus,
+QTreeWidget:focus, QTableWidget:focus, QListWidget:focus {
+  border:1px solid rgba(255,150,130,210); }
+QTableWidget::item:selected, QTreeWidget::item:selected,
+QListWidget::item:selected { background:rgba(170,34,26,185); }
+QFrame#card {
+  background:qlineargradient(x1:0,y1:0,x2:0,y2:1,
+    stop:0 rgba(58,18,14,242), stop:0.5 rgba(34,9,8,242),
+    stop:1 rgba(22,5,5,246));
+  border:1px solid rgba(255,150,130,95); }
+QFrame#tradeCard {
+  background:qlineargradient(x1:0,y1:0,x2:0,y2:1,
+    stop:0 rgba(52,16,13,240), stop:1 rgba(22,5,5,244));
+  border:1px solid rgba(255,150,130,70); }
+QLabel#activity { color:#ffb59d; }
+QLabel#plainLabel { color:#ffb59d; }
+QLabel#evidence { color:#ffb59d; }
+QProgressBar::chunk {
+  background:qlineargradient(x1:0,y1:0,x2:1,y2:0,
+    stop:0 #8f1d14, stop:0.7 #ff6a55, stop:1 #ffcf7d); }
+QCheckBox::indicator:checked { background:#c22e22;
+  border:1px solid #ffc4b5; }
+QScrollBar::handle { background:rgba(255,130,110,190); }
+QScrollBar::handle:hover { background:rgba(255,150,130,170); }
+"""
+
+
+def stylesheet(real=False):
+    """The app's full stylesheet for the mode: paper (the normal
+    glass) or real (the same glass shifted red, end to end)."""
+    return STYLE + REAL_STYLE if real else STYLE
+
+
 _backdrop_cache = {}
 
 
@@ -219,38 +294,63 @@ def _glow(p, cx, cy, radius, color, alpha):
     p.drawEllipse(QRectF(cx - radius, cy - radius, radius * 2, radius * 2))
 
 
-def backdrop(width, height):
+def backdrop(width, height, real=False):
     """The vision-blur background, baked once per size and cached.
 
     Painted at a seventh of the size and scaled up smooth, which is a
     real blur of a real painted hive glow, at no per-frame cost.
+    In real-money mode the same painting is lit red instead of teal:
+    the whole room changes color with the mode.
     """
     width, height = max(width, 64), max(height, 64)
-    if (width, height) in _backdrop_cache:
-        return _backdrop_cache[(width, height)]
+    key = (width, height, bool(real))
+    if key in _backdrop_cache:
+        return _backdrop_cache[key]
     w, h = max(150, width // 7), max(84, height // 7)
     img = QImage(w, h, QImage.Format_RGB32)
     p = QPainter(img)
     p.setRenderHint(QPainter.Antialiasing)
+    if real:
+        base_cols = (QColor(30, 9, 8), QColor(20, 5, 7),
+                     QColor(26, 8, 5))
+        glow_cols = (QColor(255, 176, 66), QColor(226, 54, 38),
+                     QColor(196, 44, 30), QColor(214, 74, 40),
+                     QColor(240, 150, 52), QColor(255, 110, 80))
+        tendril_cols = (QColor(255, 120, 95), QColor(226, 70, 50),
+                        QColor(255, 140, 105), QColor(255, 190, 84),
+                        QColor(255, 100, 80))
+        spore_teal = QColor(255, 110, 90)
+        spore_creep = QColor(255, 170, 80)
+        spore_amber = AMBER
+    else:
+        base_cols = (QColor(7, 22, 22), QColor(5, 15, 17),
+                     QColor(9, 18, 12))
+        glow_cols = (QColor(255, 176, 66), QColor(18, 190, 160),
+                     QColor(62, 190, 92), QColor(16, 150, 170),
+                     QColor(240, 150, 52), QColor(40, 220, 190))
+        tendril_cols = (QColor(70, 230, 150), QColor(30, 200, 180),
+                        QColor(40, 210, 190), QColor(255, 190, 84),
+                        QColor(90, 230, 140))
+        spore_teal, spore_creep, spore_amber = TEAL, CREEP, AMBER
     base = QLinearGradient(0, 0, w, h)
-    base.setColorAt(0, QColor(7, 22, 22))
-    base.setColorAt(0.45, QColor(5, 15, 17))
-    base.setColorAt(1, QColor(9, 18, 12))
+    base.setColorAt(0, base_cols[0])
+    base.setColorAt(0.45, base_cols[1])
+    base.setColorAt(1, base_cols[2])
     p.fillRect(0, 0, w, h, QBrush(base))
     # Depth of field: big soft hive light behind everything.
-    _glow(p, w * 0.13, h * 0.18, w * 0.30, QColor(255, 176, 66), 215)
-    _glow(p, w * 0.10, h * 0.92, w * 0.38, QColor(18, 190, 160), 230)
-    _glow(p, w * 0.55, h * 1.02, w * 0.42, QColor(62, 190, 92), 190)
-    _glow(p, w * 0.96, h * 0.10, w * 0.34, QColor(16, 150, 170), 205)
-    _glow(p, w * 0.82, h * 0.72, w * 0.22, QColor(240, 150, 52), 130)
-    _glow(p, w * 0.38, h * 0.42, w * 0.20, QColor(40, 220, 190), 110)
+    _glow(p, w * 0.13, h * 0.18, w * 0.30, glow_cols[0], 215)
+    _glow(p, w * 0.10, h * 0.92, w * 0.38, glow_cols[1], 230)
+    _glow(p, w * 0.55, h * 1.02, w * 0.42, glow_cols[2], 190)
+    _glow(p, w * 0.96, h * 0.10, w * 0.34, glow_cols[3], 205)
+    _glow(p, w * 0.82, h * 0.72, w * 0.22, glow_cols[4], 130)
+    _glow(p, w * 0.38, h * 0.42, w * 0.20, glow_cols[5], 110)
     # Creep tendrils crawling out of the dark, out of focus.
     for i, (y0, bend, col, thick) in enumerate((
-            (0.98, 0.55, QColor(70, 230, 150), 5),
-            (1.05, 0.72, QColor(30, 200, 180), 7),
-            (0.02, 0.30, QColor(40, 210, 190), 4),
-            (1.0, 0.38, QColor(255, 190, 84), 3),
-            (0.08, 0.62, QColor(90, 230, 140), 3))):
+            (0.98, 0.55, tendril_cols[0], 5),
+            (1.05, 0.72, tendril_cols[1], 7),
+            (0.02, 0.30, tendril_cols[2], 4),
+            (1.0, 0.38, tendril_cols[3], 3),
+            (0.08, 0.62, tendril_cols[4], 3))):
         path = QPainterPath(QPointF(-10, h * y0))
         path.cubicTo(QPointF(w * 0.3, h * bend),
                      QPointF(w * 0.65, h * (y0 + bend) / 2),
@@ -259,12 +359,12 @@ def backdrop(width, height):
         p.setPen(QPen(c, thick, Qt.SolidLine, Qt.RoundCap))
         p.setBrush(Qt.NoBrush); p.drawPath(path)
     # Bokeh spores, near and far.
-    spores = ((0.06, 0.55, 9, TEAL), (0.2, 0.08, 6, AMBER),
-              (0.3, 0.88, 12, CREEP), (0.47, 0.16, 5, TEAL),
-              (0.62, 0.9, 8, AMBER), (0.74, 0.3, 13, TEAL),
-              (0.88, 0.58, 6, CREEP), (0.95, 0.9, 10, TEAL),
-              (0.52, 0.62, 5, AMBER), (0.16, 0.76, 5, AMBER),
-              (0.68, 0.08, 7, CREEP), (0.36, 0.34, 4, AMBER))
+    spores = ((0.06, 0.55, 9, spore_teal), (0.2, 0.08, 6, spore_amber),
+              (0.3, 0.88, 12, spore_creep), (0.47, 0.16, 5, spore_teal),
+              (0.62, 0.9, 8, spore_amber), (0.74, 0.3, 13, spore_teal),
+              (0.88, 0.58, 6, spore_creep), (0.95, 0.9, 10, spore_teal),
+              (0.52, 0.62, 5, spore_amber), (0.16, 0.76, 5, spore_amber),
+              (0.68, 0.08, 7, spore_creep), (0.36, 0.34, 4, spore_amber))
     for x, y, r, col in spores:
         _glow(p, w * x, h * y, r * 2.2, col, 235)
         c = QColor(col); c.setAlpha(200)
@@ -284,7 +384,7 @@ def backdrop(width, height):
     p.end()
     pix = QPixmap.fromImage(big)
     _backdrop_cache.clear()
-    _backdrop_cache[(width, height)] = pix
+    _backdrop_cache[key] = pix
     return pix
 
 

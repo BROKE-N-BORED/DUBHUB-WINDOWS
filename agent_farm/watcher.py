@@ -84,6 +84,7 @@ that system's own mechanism. The data folder there is
 import argparse
 import json
 import os
+import re
 import shutil
 import signal
 import sqlite3
@@ -153,6 +154,15 @@ OPEN_CHECK_RESERVE_SECONDS = 12.0
 # else.
 POLYMARKET_MIN_LEFT_SECONDS = 20.0
 POLYMARKET_RESERVE_SECONDS = 8.0
+# The guaranteed turn: when a due lane was crowded out of the
+# minute tail above (a heavy minute left less than the minimum
+# still in hand), the watcher loop itself offers it one run with
+# this much room outright -- see polymarket_guaranteed_turn. This
+# changes when the lane is offered, never what it may spend: the
+# lane's deadline is this window minus the same reserve, and its
+# pacing, request budget and timed pause decide the rest, exactly
+# as they do for a tail run.
+POLYMARKET_GUARANTEED_SECONDS = 50.0
 PROC_ROOT = Path("/proc")
 _systemd_cache = None
 
@@ -213,14 +223,14 @@ def _write(path, text, mode=0o644):
     """Whole file at once: a half-written service is never seen."""
     path.parent.mkdir(parents=True, exist_ok=True)
     tmp = path.with_name(path.name + ".tmp")
-    tmp.write_text(text)
+    tmp.write_text(text, encoding="utf-8")
     os.chmod(tmp, mode)
     os.replace(tmp, path)
 
 
 def _saved(data):
     try:
-        out = json.loads((data / "watcher-install.json").read_text())
+        out = json.loads((data / "watcher-install.json").read_text(encoding="utf-8"))
         return out if isinstance(out, dict) else {}
     except Exception:
         return {}
@@ -328,7 +338,8 @@ def autostart_text(app, data, python, enabled=False):
 
 def _default_runner(cmd):
     try:
-        p = subprocess.run(cmd, capture_output=True, text=True, timeout=20)
+        p = subprocess.run(cmd, capture_output=True, text=True,
+                           errors="replace", timeout=20)
         return p.returncode, p.stdout or "", p.stderr or ""
     except (OSError, subprocess.TimeoutExpired) as e:
         return 1, "", str(e)
@@ -365,7 +376,7 @@ def _systemd_state(home, runner):
 
 def _autostart_enabled(path):
     try:
-        lines = path.read_text().splitlines()
+        lines = path.read_text(encoding="utf-8").splitlines()
     except OSError:
         return False
     seen = {}
@@ -379,7 +390,7 @@ def _autostart_enabled(path):
 
 def _set_autostart_enabled(path, enabled):
     out, done = [], set()
-    for line in path.read_text().splitlines():
+    for line in path.read_text(encoding="utf-8").splitlines():
         key = line.partition("=")[0].strip()
         if key == "Hidden":
             line, _ = "Hidden=%s" % ("false" if enabled else "true"), done.add(key)
@@ -508,14 +519,31 @@ def task_xml(app, data, python, enabled=False):
 
 def _schtasks_state(runner=None):
     """{enabled, running, state} from the scheduler's own answer, or
-    None when the task is not there. The verbose list's labels are
-    the scheduler's English ones; on a Windows in another language
-    the installed/not-installed answer still holds, and the pid
-    file's own evidence covers "running"."""
+    None when the task is not there.
+
+    Enabled comes from the task XML (<Settings><Enabled>), which
+    is the same in every Windows language; the verbose list's
+    labels are translated, and reading only those meant a
+    non-English Windows reported the watcher off and an upgrade
+    rewrote the task disabled.  The list is still read for
+    "running" where its English labels exist, and the pid file's
+    own evidence covers running everywhere else.
+    """
+    rc, out, _ = _schtasks(
+        ["/Query", "/TN", TASK_NAME, "/XML"], runner)
+    enabled = None
+    if rc == 0 and out:
+        m = re.search(r"<Settings>.*?<Enabled>(true|false)</Enabled>",
+                      out, re.S)
+        if m:
+            enabled = m.group(1) == "true"
     rc, out, _ = _schtasks(
         ["/Query", "/TN", TASK_NAME, "/FO", "LIST", "/V"], runner)
     if rc != 0:
-        return None
+        if enabled is None:
+            return None
+        return {"enabled": enabled, "running": False,
+                "state": "unknown"}
     fields = {}
     for line in (out or "").splitlines():
         if ":" in line:
@@ -523,7 +551,9 @@ def _schtasks_state(runner=None):
             fields[key.strip().lower()] = value.strip()
     state = fields.get("scheduled task state", "")
     status = fields.get("status", "")
-    return {"enabled": state.lower() == "enabled",
+    if enabled is None:
+        enabled = state.lower() == "enabled"
+    return {"enabled": enabled,
             "running": status.lower() == "running",
             "state": status or state or "unknown"}
 
@@ -537,7 +567,7 @@ def _watcher_pid(data):
         # The pid file records the program the watcher started as;
         # the live process must be running that same program.
         try:
-            saved = json.loads((data / "watcher.pid").read_text())
+            saved = json.loads((data / "watcher.pid").read_text(encoding="utf-8"))
             pid, exe = int(saved["pid"]), str(saved["exe"])
         except Exception:
             return None
@@ -546,7 +576,7 @@ def _watcher_pid(data):
             return pid
         return None
     try:
-        pid = int((data / "watcher.pid").read_text().strip())
+        pid = int((data / "watcher.pid").read_text(encoding="utf-8").strip())
         cmd = (PROC_ROOT / str(pid) / "cmdline").read_bytes()
     except Exception:
         return None
@@ -561,14 +591,15 @@ def _write_pid_file(data):
     if IS_WINDOWS:
         (data / "watcher.pid").write_text(json.dumps(
             {"pid": os.getpid(),
-             "exe": str(Path(sys.executable).absolute())}) + "\n")
+             "exe": str(Path(sys.executable).absolute())}) + "\n", encoding="utf-8")
     else:
-        (data / "watcher.pid").write_text(str(os.getpid()) + "\n")
+        (data / "watcher.pid").write_text(
+            str(os.getpid()) + "\n", encoding="utf-8")
 
 
 def _pid_file_is_mine(data):
     try:
-        raw = (data / "watcher.pid").read_text().strip()
+        raw = (data / "watcher.pid").read_text(encoding="utf-8").strip()
     except OSError:
         return False
     if IS_WINDOWS:
@@ -584,7 +615,7 @@ def _launch(data, popen=None):
     app = _app_dir(saved.get("app_dir"))
     python = saved.get("python") or sys.executable
     data.mkdir(parents=True, exist_ok=True)
-    log = open(data / "watcher.log", "a")
+    log = open(data / "watcher.log", "a", encoding="utf-8")
     try:
         if popen is None and IS_WINDOWS:
             spawn_detached(_command(app, data, python), log)
@@ -1295,6 +1326,44 @@ def polymarket_between_polls(farm, seconds_left, now=None, lane=None):
                         % (type(e).__name__, e)}
 
 
+def polymarket_guaranteed_turn(farm, now=None, lane=None):
+    """The Polymarket lane's guaranteed turn, owed by the watcher
+    loop itself when the minute tail could not afford it.
+
+    The tail offers the lane only a quiet slot with at least
+    POLYMARKET_MIN_LEFT_SECONDS of the minute still in hand, so on
+    a slow network -- the minute check eating the whole minute,
+    every minute -- a due lane silently never runs: live on XP
+    2026-12-19 it made zero attempts in over three hours while
+    due() said due the whole time. This is the loop making good on
+    the turn instead: when the lane is due and not stopped, it is
+    offered one run with POLYMARKET_GUARANTEED_SECONDS of room
+    outright, so a slow minute can delay its start but never skip
+    it for hours. The offer itself spends nothing and changes no
+    manners: due() already refuses while the lane's own timed
+    pause lasts, a stopped lane (Emergency Stop, or the lane's
+    own switch off) is not offered at all, and the run is
+    polymarket_between_polls under the same deadline, budget and
+    busy-yield rules as a tail run. Returns the lane result, or
+    None when no turn was owed. Never raises."""
+    now = time.time() if now is None else now
+    try:
+        if lane is None:
+            if __package__:
+                from .polymarket import PolymarketLane
+            else:
+                sys.path.insert(
+                    0, str(Path(__file__).resolve().parent.parent))
+                from agent_farm.polymarket import PolymarketLane
+            lane = PolymarketLane(farm)
+        if lane._stopped() or not lane.due(now):
+            return None
+    except Exception:
+        return None
+    return polymarket_between_polls(
+        farm, POLYMARKET_GUARANTEED_SECONDS, now=now, lane=lane)
+
+
 def phase2_between_polls(farm, seconds_left, now=None):
     """One maker-lane + cross-platform pass, if this minute can
     afford it.
@@ -1448,6 +1517,30 @@ def _records_loop(data, stop, interval=RECORDS_SECONDS,
                 pass
 
 
+def _sink_none_streams(data):
+    """Point missing console streams at watcher.log.
+
+    The Windows task runs pythonw.exe, which provides no console:
+    sys.stdout/sys.stderr are None and the first print() in the
+    loop raises, killing the watcher after one cycle (the GUI
+    launcher already sinks its streams; the watcher never got the
+    same treatment).  A real console is left exactly as it is.
+    """
+    if sys.stdout is not None and sys.stderr is not None:
+        return None
+    try:
+        data.mkdir(parents=True, exist_ok=True)
+        sink = open(data / "watcher.log", "a", buffering=1,
+                    encoding="utf-8", errors="replace")
+    except Exception:
+        return None
+    if sys.stdout is None:
+        sys.stdout = sink
+    if sys.stderr is None:
+        sys.stderr = sink
+    return sink
+
+
 def run_watcher(data_dir=None, once=False, *, interval=POLL_SECONDS, farm=None,
                 clock=time.time, sleeper=None, stop_event=None,
                 max_cycles=None, records=True, history=True,
@@ -1457,7 +1550,8 @@ def run_watcher(data_dir=None, once=False, *, interval=POLL_SECONDS, farm=None,
     causes a burst: the next check is simply the next one."""
     data = _abs(farm.data_dir) if farm is not None else _data_dir(data_dir)
     data.mkdir(parents=True, exist_ok=True)
-    handle = open(data / "watcher.lock", "a+")
+    _sink_none_streams(data)
+    handle = open(data / "watcher.lock", "a+", encoding="utf-8")
     try:
         lock_handle(handle, nonblocking=True)
     except BlockingIOError:
@@ -1471,7 +1565,7 @@ def run_watcher(data_dir=None, once=False, *, interval=POLL_SECONDS, farm=None,
     own_farm, old_handlers = farm is None, {}
     last, cycles, said = None, 0, None
     try:
-        (data / "watcher.pid").write_text(str(os.getpid()) + "\n")
+        _write_pid_file(data)
         if farm is None:
             farm = _make_farm(data)
         if records and not once:
@@ -1504,11 +1598,26 @@ def run_watcher(data_dir=None, once=False, *, interval=POLL_SECONDS, farm=None,
             # pending/open, never after a skipped check (another
             # process has this minute), then +20s/+40s open slots
             # anchored to the minute start. See _subminute_tail.
-            _subminute_tail(
+            tail = _subminute_tail(
                 farm, started, due, clock,
                 sleeper or stop.wait, stop, history=history,
                 can_history=bool(last["polled"]
                                  and not last.get("skipped")))
+            if history and not stop.is_set() \
+                    and last["polled"] and not last.get("skipped") \
+                    and not (tail or {}).get("polymarket"):
+                # The tail never offered the Polymarket lane this
+                # minute -- a heavy check left it too little room.
+                # If the lane is due, the loop owes it its
+                # guaranteed turn before the next minute, so slow
+                # minutes delay it but can never starve it. A lane
+                # the tail did offer (ran, yielded, or errored)
+                # got its turn and is not offered twice.
+                turn = polymarket_guaranteed_turn(farm, now=clock())
+                if turn and (turn.get("requests")
+                             or turn.get("error")):
+                    print("DUBHUB polymarket: %s"
+                          % turn.get("text", ""), flush=True)
         return {"ran": True, "cycles": cycles, "last": last}
     finally:
         records_stop.set()

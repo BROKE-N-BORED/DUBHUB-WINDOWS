@@ -1,19 +1,22 @@
-"""Real-money mode (Windows build): gates, signing, ledger
-separation, parity seam, phone-deck restriction.
+"""Real-money mode (Windows build): the top Paper/Real switch,
+gates, signing, ledger separation, parity seam, phone-deck
+restriction.
 
 Everything here runs with mocked venue transports and a fake DPAPI
 transform -- no network, no funded account, no real order. The
 platform flag is simulated, exactly like the schtasks tests fake
-the service manager. What is proved: the wiring (mode check -> lane
-enablement -> typed confirmations -> permission check -> fresh
-quote -> ledger-first record -> venue call), the signing schemes
-against known-answer vectors, and that paper and real records can
-never share a file.
+the service manager. What is proved: the wiring (mode check -> the
+switch's lane enablement -> permission check -> fresh quote ->
+ledger-first record -> venue call), the signing schemes against
+known-answer vectors, that paper and real records can never share
+a file, and that no typed unlock phrase exists anywhere -- the
+switch is the only control.
 """
 import base64
 import hashlib
 import hmac
 import json
+import os
 import sys
 import tempfile
 import unittest
@@ -49,12 +52,8 @@ class RealBase(unittest.TestCase):
     def save_key(self, venue, public="pub-id", secret=b"s3cret-value"):
         keyvault.put(self.data, venue, public, secret)
 
-    def enable(self, lane, confirm_first=True):
-        realmode.enable_lane(self.data, lane,
-                             realmode.enable_phrase(lane))
-        if confirm_first:
-            realmode.confirm_first_order(
-                self.data, lane, realmode.first_order_phrase(lane))
+    def enable(self, lane):
+        realmode.enable_lane(self.data, lane)
 
 
 class ModeGateTests(RealBase):
@@ -63,24 +62,63 @@ class ModeGateTests(RealBase):
         self.assertEqual(state["mode"], "paper")
         self.assertIsNone(realmode.marker(self.data))
 
-    def test_enable_needs_exact_typed_phrase(self):
-        with self.assertRaises(realmode.NeedsConfirmation):
-            realmode.enable_lane(self.data, "kalshi", "yes please")
-        realmode.enable_lane(self.data, "kalshi",
-                             "ENABLE REAL KALSHI")
+    def test_switch_flips_mode_app_wide(self):
+        # One flip of the top switch: every lane goes real at once.
+        realmode.set_app_mode(self.data, True)
         state = realmode.mode_state(self.data)
-        self.assertTrue(state["lanes"]["kalshi"]["enabled"])
-        self.assertFalse(state["lanes"]["coins"]["enabled"])
+        self.assertEqual(state["mode"], "real")
+        for lane in realmode.LANES:
+            self.assertTrue(state["lanes"][lane]["enabled"], lane)
+            realmode.check_order_allowed(self.data, lane)
         mark = realmode.marker(self.data)
         self.assertIn("REAL MONEY MODE", mark["text"])
-        self.assertEqual(mark["lanes"], ["kalshi"])
+        self.assertEqual(sorted(mark["lanes"]),
+                         sorted(realmode.LANES))
+        # One flip back: everything is paper again, orders refused.
+        realmode.set_app_mode(self.data, False)
+        state = realmode.mode_state(self.data)
+        self.assertEqual(state["mode"], "paper")
+        self.assertIsNone(realmode.marker(self.data))
+        for lane in realmode.LANES:
+            self.assertFalse(state["lanes"][lane]["enabled"], lane)
+            with self.assertRaises(realmode.RealModeError):
+                realmode.check_order_allowed(self.data, lane)
+
+    def test_first_order_after_flip_needs_no_phrase(self):
+        # The flip IS the whole gate: the first real order right
+        # after it passes check_order_allowed with nothing typed.
+        realmode.set_app_mode(self.data, True)
+        row = realmode.check_order_allowed(self.data, "coins")
+        self.assertTrue(row["enabled"])
+
+    def test_flipping_one_lane_off_stops_its_orders(self):
+        realmode.set_app_mode(self.data, True)
+        realmode.disable_lane(self.data, "kalshi")
+        with self.assertRaises(realmode.RealModeError):
+            realmode.check_order_allowed(self.data, "kalshi")
+        realmode.check_order_allowed(self.data, "coins")
+
+    def test_no_typed_phrases_anywhere(self):
+        # The phrase machinery is gone from the module...
+        for name in ("enable_phrase", "first_order_phrase",
+                     "confirm_first_order", "NeedsConfirmation"):
+            self.assertFalse(hasattr(realmode, name), name)
+        # ...and from every package source file.
+        root = Path(__file__).parent.parent / "agent_farm"
+        for path in root.glob("*.py"):
+            text = path.read_text()
+            for token in ("ENABLE REAL", "FIRST REAL ORDER",
+                          "NeedsConfirmation", "confirm_first_order"):
+                self.assertNotIn(token, text,
+                                 "%s in %s" % (token, path.name))
 
     def test_mode_refuses_off_windows(self):
         with mock.patch.object(realmode.platform_layer, "IS_WINDOWS",
                                False):
             with self.assertRaises(realmode.RealModeError):
-                realmode.enable_lane(self.data, "kalshi",
-                                     "ENABLE REAL KALSHI")
+                realmode.set_app_mode(self.data, True)
+            with self.assertRaises(realmode.RealModeError):
+                realmode.enable_lane(self.data, "kalshi")
 
     def test_halt_blocks_and_persists(self):
         self.enable("kalshi")
@@ -88,14 +126,6 @@ class ModeGateTests(RealBase):
         with self.assertRaises(realmode.RealModeError):
             realmode.check_order_allowed(self.data, "kalshi")
         self.assertTrue(realmode.mode_state(self.data)["halted"])
-
-    def test_first_order_confirmation_is_a_separate_gate(self):
-        realmode.enable_lane(self.data, "coins", "ENABLE REAL COINS")
-        with self.assertRaises(realmode.NeedsConfirmation):
-            realmode.check_order_allowed(self.data, "coins")
-        realmode.confirm_first_order(self.data, "coins",
-                                     "FIRST REAL ORDER COINS")
-        realmode.check_order_allowed(self.data, "coins")
 
 
 class VaultTests(RealBase):
@@ -215,12 +245,9 @@ class ExecutionTests(RealBase):
         with self.assertRaises(realmode.RealModeError):
             realexec.place_real_order(self.data, dict(self.INTENT),
                                       transport=transport)
-        self.enable("kalshi", confirm_first=False)
-        with self.assertRaises(realmode.NeedsConfirmation):
-            realexec.place_real_order(self.data, dict(self.INTENT),
-                                      transport=transport)
-        realmode.confirm_first_order(self.data, "kalshi",
-                                     "FIRST REAL ORDER KALSHI")
+        # Flip the switch and the very first real order flows --
+        # no phrase, no second gate.
+        realmode.set_app_mode(self.data, True)
         row = realexec.place_real_order(self.data, dict(self.INTENT),
                                         transport=transport)
         self.assertEqual(row["venue_order_id"], "K-ORDER-1")
@@ -303,9 +330,7 @@ class ExecutionTests(RealBase):
             if "bookTicker" in url:
                 return 200, {"askPrice": "100.0", "bidPrice": "99.0"}
             return 200, {"orderId": 7, "status": "NEW"}
-        realmode.enable_lane(self.data, "coins", "ENABLE REAL COINS")
-        realmode.confirm_first_order(self.data, "coins",
-                                     "FIRST REAL ORDER COINS")
+        self.enable("coins")
         intent = {"lane": "coins", "venue": "binanceus",
                   "symbol": "BTCUSD", "side": "buy", "qty": 0.01,
                   "price": 100.0, "dollars": 1.0, "plan": {}}
@@ -329,9 +354,7 @@ class ExecutionTests(RealBase):
             assert "API-Sign" in headers
             return 200, {"error": [], "result": {"txid": ["TX-1"],
                                                  "descr": {}}}
-        realmode.enable_lane(self.data, "coins", "ENABLE REAL COINS")
-        realmode.confirm_first_order(self.data, "coins",
-                                     "FIRST REAL ORDER COINS")
+        self.enable("coins")
         intent = {"lane": "coins", "venue": "kraken",
                   "symbol": "XXBTZUSD", "side": "buy", "qty": 0.01,
                   "price": 100.0, "dollars": 1.0, "plan": {}}
@@ -343,10 +366,7 @@ class ExecutionTests(RealBase):
 
     def test_polymarket_via_injected_sdk(self):
         self.save_key("polymarket", secret=b"0x" + b"ab" * 32)
-        realmode.enable_lane(self.data, "polymarket",
-                             "ENABLE REAL POLYMARKET")
-        realmode.confirm_first_order(self.data, "polymarket",
-                                     "FIRST REAL ORDER POLYMARKET")
+        self.enable("polymarket")
         posted = {}
 
         class FakeSDK:
@@ -407,9 +427,7 @@ class ParitySeamTests(RealBase):
     def test_intent_to_venue_and_ledger_parity(self):
         self.save_key("kraken",
                       secret=base64.b64encode(b"kraken-secret"))
-        realmode.enable_lane(self.data, "coins", "ENABLE REAL COINS")
-        realmode.confirm_first_order(self.data, "coins",
-                                     "FIRST REAL ORDER COINS")
+        self.enable("coins")
         captured = {}
 
         def transport(method, url, headers, body):
@@ -492,6 +510,89 @@ class SeparationTests(unittest.TestCase):
                 if mods & venues:
                     offenders.append(path.name)
         self.assertEqual(offenders, [])
+
+
+class ThemeTests(unittest.TestCase):
+    def test_stylesheet_differs_between_modes(self):
+        from agent_farm import theme
+        paper = theme.stylesheet(False)
+        real = theme.stylesheet(True)
+        self.assertNotEqual(paper, real)
+        # The real shift is a full override layer on top of paper,
+        # and its deep-red dialog surface exists only in real mode.
+        self.assertTrue(real.startswith(paper))
+        self.assertIn("#3d0605", real)
+        self.assertNotIn("#3d0605", paper)
+
+
+@unittest.skipUnless(os.environ.get(
+    "AGENT_FARM_QT_TESTS") == "1", "Qt env")
+class TopSwitchWindowTests(RealBase):
+    """The casino pattern, end to end in the real window: ONE
+    switch at the top; flipping it changes the mode for the whole
+    app AND changes the whole app's color; the words REAL MONEY
+    are on screen; flipping back restores paper exactly."""
+
+    def setUp(self):
+        super().setUp()
+        from PySide6.QtWidgets import QApplication
+        self.app = QApplication.instance() or QApplication([])
+        import agent_farm.app as app_module
+        self.app_module = app_module
+        self._app_patch = mock.patch.object(app_module, "IS_WINDOWS",
+                                            True)
+        self._app_patch.start()
+        self.addCleanup(self._app_patch.stop)
+        # The farm's own file locks read the platform flag too and
+        # would take the Windows path on this Linux test box, so the
+        # flag goes back off while the farm and window are built;
+        # _flip() turns it on for exactly the switch flip, which is
+        # the only moment realmode checks it.
+        platform_layer.IS_WINDOWS = False
+        from agent_farm.core import Farm
+        self.farm = Farm(self.data)
+        self.w = app_module.Window(self.farm)
+        self.w._say = lambda *a: None
+        self.addCleanup(self.w.close)
+
+    def _flip(self, on):
+        platform_layer.IS_WINDOWS = True
+        try:
+            self.w.mode_switch.setChecked(on)
+        finally:
+            platform_layer.IS_WINDOWS = False
+
+    def test_switch_flips_mode_theme_and_banner(self):
+        from agent_farm import theme
+        w = self.w
+        switch = w.mode_switch
+        self.assertIsNotNone(switch)
+        self.assertFalse(switch.isChecked())
+        self.assertEqual(switch.text(), "PAPER")
+        self.assertTrue(w.real_banner.isHidden())
+        self.assertEqual(realmode.mode_state(self.data)["mode"],
+                         "paper")
+
+        self._flip(True)          # the one click
+        self.assertEqual(realmode.mode_state(self.data)["mode"],
+                         "real")
+        self.assertEqual(switch.text(), "REAL MONEY")
+        self.assertFalse(w.real_banner.isHidden())
+        self.assertIn("REAL MONEY", w.real_banner.text())
+        self.assertTrue(w._real_theme)
+        self.assertEqual(self.app.styleSheet(), theme.stylesheet(True))
+        self.assertNotEqual(
+            theme.backdrop(280, 200, real=False).toImage(),
+            theme.backdrop(280, 200, real=True).toImage())
+
+        self._flip(False)         # one click back
+        self.assertEqual(realmode.mode_state(self.data)["mode"],
+                         "paper")
+        self.assertEqual(switch.text(), "PAPER")
+        self.assertTrue(w.real_banner.isHidden())
+        self.assertFalse(w._real_theme)
+        self.assertEqual(self.app.styleSheet(),
+                         theme.stylesheet(False))
 
 
 if __name__ == "__main__":

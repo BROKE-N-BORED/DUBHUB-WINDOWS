@@ -31,7 +31,7 @@ Honesty rules built in:
   all. A local model is used only when the user has picked one;
   nothing is preselected silently.
 """
-from .timeutil import local_datetime, stamp as _local_stamp
+from .timeutil import local_datetime, stamp as _local_stamp, zone_abbrev
 import csv
 import hashlib
 import json
@@ -47,6 +47,8 @@ import zipfile
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
+from . import https_ctx
+from .platform_layer import is_link
 from .core import (classify_request, content_secret_hit,
                    is_secret_name, slug)
 
@@ -312,7 +314,7 @@ CREATE TABLE IF NOT EXISTS coord_workers(
                 or "http://127.0.0.1:11434").rstrip("/")
         names = []
         try:
-            with urllib.request.urlopen(base + "/api/tags",
+            with https_ctx.urlopen(base + "/api/tags",
                                         timeout=2) as r:
                 data = json.loads(r.read().decode("utf-8"))
             names = sorted(m.get("name", "")
@@ -693,12 +695,12 @@ CREATE TABLE IF NOT EXISTS coord_workers(
                              if not d.startswith(".")
                              and d != "__pycache__"
                              and not is_secret_name(d)
-                             and not Path(root, d).is_symlink())
+                             and not is_link(Path(root, d)))
             for name in sorted(names):
                 path = Path(root, name)
                 rel = str(path.relative_to(folder))
                 if (name.startswith(".") or is_secret_name(name)
-                        or path.is_symlink() or not path.is_file()
+                        or is_link(path) or not path.is_file()
                         or root_resolved not in path.resolve().parents
                         or content_secret_hit(path)):
                     withheld.append(rel)
@@ -720,7 +722,7 @@ CREATE TABLE IF NOT EXISTS coord_workers(
     def _safe_copy(folder, path, dest):
         root = Path(folder).resolve()
         real = Path(path).resolve()
-        if (Path(path).is_symlink() or root not in real.parents
+        if (is_link(path) or root not in real.parents
                 or is_secret_name(Path(path).name)
                 or content_secret_hit(path)):
             raise RuntimeError(
@@ -978,7 +980,8 @@ CREATE TABLE IF NOT EXISTS coord_workers(
              for m in got), key=lambda m: m["file"].lower())
         (pack / "MANIFEST.json").write_text(
             json.dumps({"pack": folder.name,
-                        "made": local_datetime().strftime("%Y-%m-%d %H:%M %Z"),
+                        "made": local_datetime().strftime("%Y-%m-%d %H:%M")
+                        + " " + zone_abbrev(),
                         "files": manifest}, indent=2), encoding="utf-8")
         (pack / "README.md").write_text(
             "# %s\n\n%d files, %s.\n\n%s\n" % (

@@ -40,7 +40,7 @@ from PySide6.QtWidgets import (
 from .core import (VERSION, Coordinator, Farm, OllamaClient, OllamaError,
                    approval_confirmation, approve, classify_request,
                    ram_status, reject_approval)
-from .theme import STYLE, GlassPanel, HiveView, backdrop
+from .theme import STYLE, GlassPanel, HiveView, backdrop, stylesheet
 from .timeutil import parse_saved_time, timezone_name
 from .plain import (age_text, existing_trades, format_time, plain_error,
                     plain_reason, plain_symbol, plural)
@@ -49,7 +49,8 @@ from .alerts import sync_exit_alerts, urgent_exit_state
 from .watcher import (history_between_polls, phase2_between_polls,
                       polymarket_between_polls)
 from .home_state import get_home_state
-from .money import (change_fake_amount, finished_trade_math,
+from .money import (JOSHUA_VAULT_PCT, change_fake_amount,
+                    ensure_vault_pct, finished_trade_math,
                     start_fake_money, unified_money, vault_status)
 from .visual_data import load_learning, load_live_work, load_visual
 from .visual import (BaseDetail, DetailPanel, EquityChart, GapGauge,
@@ -82,7 +83,8 @@ _HOME_MONEY_KEYS = (
     "started", "worth", "cash", "waiting", "in_trades", "vault",
     "finished", "open_result", "partial_result",
     "reconciliation_problem", "prices_stale", "price_age_seconds",
-    "finished_summary", "vault_sweeps_on", "vault_pct_origin")
+    "finished_summary", "vault_sweeps_on", "vault_pct_origin",
+    "vault_chosen")
 
 
 # -- small helpers -------------------------------------------------------
@@ -479,6 +481,15 @@ def _chance_fields(row):
         plain_nums = nums.get("pick_numbers_plain")
         if plain_nums:
             lines.append(str(plain_nums))
+    # Steering, when the graded record judged this pick's band:
+    # the pulled-to-price (or gap-kept) sentence is part of why
+    # this pick was or was not trusted, so it always fits inside
+    # the why lines' cap.
+    steering = (nums.get("band_calibration") or {}).get(
+        "steering") or {}
+    if steering.get("verdict") in ("pulled", "trusted") \
+            and steering.get("plain"):
+        lines = lines[:3] + [str(steering["plain"])]
     out["why_lines"] = lines[:4]
     # Plain contract math: contracts, cents each, dollars in/out.
     filled = _num(row.get("filled"), row.get("contracts"))
@@ -878,6 +889,7 @@ def _fallback_state(farm, now):
     return {
         "source": "direct queries (home_state not present)",
         "vault_sweeps_on": vs["sweeps_on"],
+        "vault_chosen": vs["chosen"],
         "vault_pct_origin": vs["pct_origin"],
         "setup": started is not None, "running": running,
         "running_text": running_text, "stopped": stopped,
@@ -1150,6 +1162,7 @@ def _normalise_home_state(farm, data, now):
         # once made Home print "sweeps are off" while sweeps
         # were on (the same dropped-key defect, one level up).
         "vault_sweeps_on": bool(data.get("vault_sweeps_on")),
+        "vault_chosen": bool(data.get("vault_chosen")),
         "vault_pct_origin": ("joshua" if data.get("vault_pct_origin")
                              == "joshua" else "default"),
     }
@@ -1163,6 +1176,13 @@ def load_state(farm, now=None):
     """
     now = time.time() if now is None else now
     state, problem = None, ""
+    try:
+        # Upgrade path: an account started before the set-aside
+        # percent was part of setup gets Joshua's 75% applied
+        # automatically here -- never a prompt, never a choice.
+        ensure_vault_pct(farm)
+    except Exception:
+        pass
     try:
         data = get_home_state(farm, now=now)
         if isinstance(data, dict) and data:
@@ -1184,8 +1204,12 @@ def data_dir():
 
 def setup_log(folder):
     folder.mkdir(parents=True, exist_ok=True)
+    # encoding spelled out: the Windows default (cp1252) cannot
+    # write every character a market name or traceback can carry,
+    # and a log line that fails to write is a lost error.
     handler = RotatingFileHandler(folder / "agent-farm.log",
-                                  maxBytes=500000, backupCount=3)
+                                  maxBytes=500000, backupCount=3,
+                                  encoding="utf-8", errors="replace")
     handler.setFormatter(logging.Formatter(
         "%(asctime)s %(levelname)s %(message)s"))
     log = logging.getLogger("agent_farm")
@@ -1235,6 +1259,7 @@ class Window(QMainWindow):
         self.data = Path(getattr(self.farm, "data_dir", data_dir()))
         self.log = setup_log(self.data)
         self.state = {}
+        self._real_theme = False
         self.screen_name = "Home"
         self.lane_filter = "all"
         self.refresh_timings = {}
@@ -1320,6 +1345,8 @@ class Window(QMainWindow):
         self.phone_timer.start(2000)
 
         self.refresh_all()
+        if IS_WINDOWS:
+            self._sync_real_mode_ui()
         self._sync_recording()
         if self.trade_timer.isActive() \
                 and self.farm.get_setting("trading_recording") == "1":
@@ -1327,7 +1354,9 @@ class Window(QMainWindow):
 
     def paintEvent(self, _event):
         painter = QPainter(self)
-        painter.drawPixmap(0, 0, backdrop(self.width(), self.height()))
+        painter.drawPixmap(0, 0, backdrop(
+            self.width(), self.height(),
+            real=getattr(self, "_real_theme", False)))
         painter.end()
 
     # -- chrome: name, four screens, one stop button ---------------------
@@ -1341,6 +1370,25 @@ class Window(QMainWindow):
         self.top_note = QLabel("fake money only")
         self.top_note.setObjectName("hint")
         row.addWidget(self.top_note)
+        self.mode_switch = None
+        if IS_WINDOWS:
+            # THE real-money control: one switch at the top of the
+            # app. Paper is the normal theme; Real shifts the whole
+            # app's color and turns real orders on. One click each
+            # way -- the same kind of control the paper lanes use.
+            mode_label = QLabel("Money:")
+            mode_label.setObjectName("hint")
+            row.addWidget(mode_label)
+            self.mode_switch = QPushButton("PAPER")
+            self.mode_switch.setObjectName("modeSwitch")
+            self.mode_switch.setCheckable(True)
+            self.mode_switch.setToolTip(
+                "Paper money or real money, for the whole app. "
+                "Flip to REAL MONEY and the whole app changes "
+                "color; real orders can then be placed. Flip back "
+                "and everything is paper again.")
+            self.mode_switch.toggled.connect(self._on_mode_switch)
+            row.addWidget(self.mode_switch)
         row.addStretch(1)
         self.nav_buttons = {}
         for name in SCREENS:
@@ -1565,8 +1613,9 @@ class Window(QMainWindow):
             "fake money only, records and grades everything, and does "
             "file work you give it.\n\n"
             "No real money. No account. No keys.\n\n"
-            "Pick how much fake money to start with. Nothing is picked "
-            "until you click, and that one click starts everything.",
+            "Pick how much fake money to start with. Nothing is "
+            "picked until you click, and that one click starts "
+            "everything.",
             "plainText")
         words.setAlignment(Qt.AlignCenter)
         lay.addWidget(words)
@@ -1600,6 +1649,16 @@ class Window(QMainWindow):
         row.addWidget(restore)
         row.addStretch()
         lay.addLayout(row)
+        aside = _text(
+            "Set-aside: 75% of every win's profit goes into the "
+            "set-aside, where losses can never touch it. Joshua "
+            "set that percent on his Linux PC, and it is set "
+            "automatically when this account starts -- the same "
+            "on Windows, the same everywhere. Change it any time "
+            "later by telling DUBHUB.",
+            "guide")
+        aside.setAlignment(Qt.AlignCenter)
+        lay.addWidget(aside)
         self.first_run_error = _text("", "guide")
         self.first_run_error.setAlignment(Qt.AlignCenter)
         self.first_run_error.hide()
@@ -1614,6 +1673,10 @@ class Window(QMainWindow):
         self.home_body.setVisible(setup)
         if not setup:
             return
+        try:
+            ensure_vault_pct(self.farm)
+        except Exception:
+            pass
         visual = state.get("visual") or {}
         leads = visual.get("leads") or []
         problems = [l for l in leads if l.get("state") == "problem"]
@@ -2309,13 +2372,15 @@ class Window(QMainWindow):
                       "reset for its own price and time. Accuracy "
                       "is per platform, never blended.", "guide")
         top.addWidget(guide, 1)
-        self.learn_map_btn = QPushButton("See the learning map")
+        self.learn_map_btn = QPushButton("See the numbers")
         self.learn_map_btn.setFixedSize(190, 40)
         self.learn_map_btn.clicked.connect(self._toggle_learn_map)
         top.addWidget(self.learn_map_btn)
         lay.addLayout(top)
-        # The map: same record, drawn.  It never replaces the
-        # numbers -- the cards stay one tap away.
+        # The map IS the Learning screen (Joshua's spec): the
+        # per-platform graph of sources, analysts, corrections
+        # and the picks they touched.  The numbered cards stay
+        # one tap away behind the button, never the default.
         self.learn_map_box = QWidget()
         map_lay = QVBoxLayout(self.learn_map_box)
         map_lay.setContentsMargins(0, 0, 0, 0); map_lay.setSpacing(6)
@@ -2327,9 +2392,9 @@ class Window(QMainWindow):
             "changed, and which picks it touched.", "plainText")
         self.learn_map_detail.setFixedHeight(86)
         map_lay.addWidget(self.learn_map_detail)
-        self.learn_map_box.hide()
         lay.addWidget(self.learn_map_box, 1)
         self.learn_cards_box = QWidget()
+        self.learn_cards_box.hide()
         lay.addWidget(self.learn_cards_box, 1)
         cards_lay = QVBoxLayout(self.learn_cards_box)
         cards_lay.setContentsMargins(0, 0, 0, 0)
@@ -2377,22 +2442,39 @@ class Window(QMainWindow):
                            "What finished trades did")):
             cards[key], self._learn_bodies[key] = \
                 self._learn_card(name)
+        # Own-past tracking: is each platform predicting better
+        # than its own previous trades?  One card a platform,
+        # never blended; the market price is only the honesty
+        # check underneath (Joshua, 2026-12-18).
+        for key, name in (("track_kalshi",
+                           "7 · Beating its own past — Kalshi"),
+                          ("track_polymarket",
+                           "Beating its own past — Polymarket"),
+                          ("track_coins",
+                           "Beating its own past — Coins")):
+            cards[key], self._learn_bodies[key] = \
+                self._learn_card(name)
         row = QHBoxLayout(); row.setSpacing(7)
         row.addWidget(cards["reviewed"], 10)
         row.addWidget(cards["found"], 12)
         row.addWidget(cards["changed"], 10)
-        lay.addLayout(row, 16)
+        lay.addLayout(row, 14)
         row = QHBoxLayout(); row.setSpacing(7)
         row.addWidget(cards["picks"], 12)
         row.addWidget(cards["results"], 9)
         row.addWidget(cards["trade"], 12)
-        lay.addLayout(row, 21)
+        lay.addLayout(row, 19)
         row = QHBoxLayout(); row.setSpacing(7)
         row.addWidget(cards["acc_kalshi"], 12)
         row.addWidget(cards["acc_polymarket"], 11)
         row.addWidget(cards["acc_coins"], 10)
         row.addWidget(cards["acc_errors"], 10)
-        lay.addLayout(row, 19)
+        lay.addLayout(row, 16)
+        row = QHBoxLayout(); row.setSpacing(7)
+        row.addWidget(cards["track_kalshi"], 12)
+        row.addWidget(cards["track_polymarket"], 11)
+        row.addWidget(cards["track_coins"], 10)
+        lay.addLayout(row, 13)
         self._learning_signature = None
         return page
 
@@ -2401,10 +2483,11 @@ class Window(QMainWindow):
         self.learn_map_box.setVisible(show_map)
         self.learn_cards_box.setVisible(not show_map)
         self.learn_map_btn.setText(
-            "Back to the numbers" if show_map else "See the learning map")
+            "See the numbers" if show_map else "Back to the map")
         if show_map:
             d = self.state.get("learning_view") or {}
-            self.learn_map.set_data(d.get("map") or {})
+            self.learn_map.set_data(
+                d.get("map_graph") or d.get("map") or {})
             lib = d.get("library") or {}
             packets = lib.get("packets") or []
             history_rows = sum(int(pk.get("rows") or 0)
@@ -2466,7 +2549,8 @@ class Window(QMainWindow):
             return
         self._learning_signature = signature
         if hasattr(self, "learn_map"):
-            self.learn_map.set_data(d.get("map") or {})
+            self.learn_map.set_data(
+                d.get("map_graph") or d.get("map") or {})
         review, since = d.get("review"), d.get("since") or {}
         bodies, line = self._learn_bodies, self._learn_line
         for key in ("reviewed", "found", "changed", "picks", "results"):
@@ -2554,6 +2638,22 @@ class Window(QMainWindow):
             lay = bodies["acc_" + lane]
             _clear(lay)
             card = acc_cards.get(lane) or {}
+            if card.get("verdict"):
+                line(lay, card["verdict"], "verdict")
+            lines = list(card.get("lines") or [])
+            if not lines:
+                line(lay, "Nothing saved yet.", "note")
+            for text in lines[:5]:
+                line(lay, text, "why")
+            lay.addStretch()
+        # Own-past tracking cards: same shape, verdict first.
+        track_cards = {c.get("lane"): c for c in
+                       d.get("tracking_cards") or []
+                       if isinstance(c, dict)}
+        for lane in ("kalshi", "polymarket", "coins"):
+            lay = bodies["track_" + lane]
+            _clear(lay)
+            card = track_cards.get(lane) or {}
             if card.get("verdict"):
                 line(lay, card["verdict"], "verdict")
             lines = list(card.get("lines") or [])
@@ -2734,32 +2834,26 @@ class Window(QMainWindow):
         page = QWidget()
         lay = QVBoxLayout(page)
         lay.setContentsMargins(0, 0, 0, 0)
-        lay.setSpacing(7)
+        lay.setSpacing(10)
         title = QLabel("Accounts")
         title.setObjectName("title")
         lay.addWidget(title)
-        lay.addWidget(_text(
-            "Every account and wallet DUBHUB knows, in one place. "
-            "Today that is the one paper account every lane spends "
-            "from, plus PredictIt (your account, $0 in it, public "
-            "prices only). Nothing real is connected.", "guide"))
-        frame, inner = _card()
+        frame, inner = _card(margins=(18, 14, 18, 16))
+        inner.setSpacing(9)
         inner.addWidget(_text("Paper account", "cardTitle"))
-        self.accounts_money = _text("", "plainText")
+        self.accounts_money = _text("", "accountMoney")
         inner.addWidget(self.accounts_money, 1)
         lay.addWidget(frame, 3)
-        frame, inner = _card()
-        inner.addWidget(_text("Lanes — their records, and what "
-                              "they watch", "cardTitle"))
-        self.accounts_lanes = _text("", "plainText")
+        frame, inner = _card(margins=(18, 14, 18, 16))
+        inner.setSpacing(9)
+        inner.addWidget(_text("Platform accounts", "cardTitle"))
+        self.accounts_lanes = _text("", "accountMoney")
         inner.addWidget(self.accounts_lanes, 1)
         lay.addWidget(frame, 4)
-        frame, inner = _card()
-        inner.addWidget(_text("Proof — what would unlock real "
-                              "money", "cardTitle"))
-        self.accounts_proof = _text("", "plainText")
-        inner.addWidget(self.accounts_proof, 1)
-        lay.addWidget(frame, 3)
+        # Joshua's rule (2026-12-19): the Accounts tab is for
+        # accounts.  Records, proof and analytics live on the
+        # screens whose job they are -- they do not appear here
+        # in any form, not even behind a toggle.
         self._accounts_cache = (0.0, None)
         return page
 
@@ -2781,19 +2875,10 @@ class Window(QMainWindow):
             self.accounts_money.setText(
                 "The account record could not be read just now.")
             return
-        plain = view.get("plain") or []
-        self.accounts_money.setText(plain[0] if plain else "")
-        self.accounts_lanes.setText("\n".join(plain[1:6]))
-        proof = []
-        for lane in ("kalshi", "polymarket"):
-            text = (view.get("proof") or {}).get(lane)
-            if text:
-                proof.append("%s: %s" % (lane.title(), text))
-        model = (view.get("proof") or {}).get("kalshi_model")
-        if model:
-            proof.append("Kalshi model: %s" % model)
-        proof.extend(plain[6:])
-        self.accounts_proof.setText("\n".join(proof))
+        opening = view.get("opening") or {}
+        self.accounts_money.setText(opening.get("summary") or "")
+        self.accounts_lanes.setText(
+            "\n\n".join(opening.get("blocks") or []))
 
     def _settings_page(self):
         page = QWidget()
@@ -2989,26 +3074,14 @@ class Window(QMainWindow):
         inner.addWidget(_text("Real money (Windows)", "cardTitle"))
         inner.addWidget(_text(
             "Paper is how DUBHUB starts and how it stays until you "
-            "turn a lane on here, on purpose, by typing its phrase. "
+            "flip the Paper / Real switch at the top of the app. "
             "Real mode runs the same screens and the same swarm; "
-            "only the orders are real. Keys are stored on this PC "
-            "only, in Windows protected storage -- never in the "
-            "database, never in a log.", "guide"))
+            "only the orders are real -- and the whole app changes "
+            "color so the mode is never in doubt. Keys are stored "
+            "on this PC only, in Windows protected storage -- "
+            "never in the database, never in a log.", "guide"))
         self.real_status = _text("", "plainText")
         inner.addWidget(self.real_status)
-        row = QHBoxLayout()
-        row.setSpacing(7)
-        for lane in ("kalshi", "polymarket", "coins"):
-            on_btn = QPushButton("Turn %s on" % lane)
-            on_btn.clicked.connect(
-                lambda _=False, l=lane: self._real_enable(l))
-            row.addWidget(on_btn)
-            off_btn = QPushButton("Turn %s off" % lane)
-            off_btn.clicked.connect(
-                lambda _=False, l=lane: self._real_disable(l))
-            row.addWidget(off_btn)
-        row.addStretch()
-        inner.addLayout(row)
         row = QHBoxLayout()
         row.setSpacing(7)
         key_btn = QPushButton("Add or replace a venue key\u2026")
@@ -3034,11 +3107,8 @@ class Window(QMainWindow):
         lines = []
         for lane in realmode.LANES:
             row = state["lanes"][lane]
-            lines.append("%s: %s%s" % (
-                lane, "REAL" if row["enabled"] else "paper",
-                " (first order confirmed)"
-                if row["enabled"] and row["first_order_confirmed"]
-                else ""))
+            lines.append("%s: %s" % (
+                lane, "REAL" if row["enabled"] else "PAPER"))
         saved = keyvault.venues_saved(self.data)
         lines.append("Keys saved on this PC: %s"
                      % (", ".join(saved) if saved else "none"))
@@ -3046,7 +3116,12 @@ class Window(QMainWindow):
             lines.append("Real money is HALTED -- no real orders.")
         label.setText("\n".join(lines))
 
-    def _sync_real_banner(self):
+    def _sync_real_mode_ui(self):
+        """Make the whole window match the real ledger's mode: the
+        top switch position, the banner, and the app-wide theme.
+        Paper = the normal theme; Real = the same app shifted red
+        with REAL MONEY on screen. Called on every refresh, so a
+        mode left on (or a halt set by the watcher) shows itself."""
         banner = getattr(self, "real_banner", None)
         if banner is None:
             return
@@ -3055,7 +3130,20 @@ class Window(QMainWindow):
             mark = realmode.marker(self.data)
         except Exception:
             mark = None
-        if mark is None:
+        real = mark is not None
+        switch = getattr(self, "mode_switch", None)
+        if switch is not None:
+            switch.blockSignals(True)
+            switch.setChecked(real)
+            switch.setText("REAL MONEY" if real else "PAPER")
+            switch.blockSignals(False)
+        if real != getattr(self, "_real_theme", False):
+            self._real_theme = real
+            app = QApplication.instance()
+            if app is not None:
+                app.setStyleSheet(stylesheet(real))
+            self.update()
+        if not real:
             banner.setVisible(False)
             self.top_note.setText("fake money only")
             return
@@ -3063,32 +3151,19 @@ class Window(QMainWindow):
         banner.setVisible(True)
         self.top_note.setText("REAL MONEY is on -- see the banner")
 
-    def _real_enable(self, lane):
-        from . import realmode
-        phrase = realmode.enable_phrase(lane)
-        typed, ok = QInputDialog.getText(
-            self, "Turn on real money: %s" % lane,
-            "This turns on REAL orders for the %s lane. Paper stays "
-            "on everywhere else.\n\nType exactly:  %s" % (lane, phrase))
-        if not ok:
-            return
-        try:
-            realmode.enable_lane(self.data, lane, typed)
-        except Exception as exc:
-            self._say("Real money", str(exc))
-            return
-        self._refresh_real_card()
-        self._sync_real_banner()
+    # Backwards-compatible name: refresh paths call this.
+    _sync_real_banner = _sync_real_mode_ui
 
-    def _real_disable(self, lane):
+    def _on_mode_switch(self, on):
+        """The top Paper/Real switch was flipped. One click: the
+        ledger flips every lane, then the whole window follows."""
         from . import realmode
         try:
-            realmode.disable_lane(self.data, lane)
+            realmode.set_app_mode(self.data, bool(on))
         except Exception as exc:
             self._say("Real money", str(exc))
-            return
         self._refresh_real_card()
-        self._sync_real_banner()
+        self._sync_real_mode_ui()
 
     def _real_key_dialog(self):
         from . import keyvault, realexec
@@ -3303,7 +3378,7 @@ class Window(QMainWindow):
 
     # -- first run, amount, stop ---------------------------------------------
 
-    def _start_fake_money(self, amount=None):
+    def _start_fake_money(self, amount=None, vault_pct=None):
         if amount is None:
             try:
                 amount = float(self.first_amount.text().strip()
@@ -3317,10 +3392,13 @@ class Window(QMainWindow):
             self.first_run_error.show()
             self.first_amount.setFocus()
             return False
-        # The one allowance, from money.py. The watcher note below
-        # is the window's own plain report of the same switch.
+        # No set-aside percent is asked here: start_fake_money
+        # sets Joshua's 75% automatically, exactly as on his
+        # Linux PC. An explicit vault_pct from a caller is passed
+        # through unchanged.
         result = start_fake_money(self.farm, amount,
-                                  start_watcher=False)
+                                  start_watcher=False,
+                                  vault_pct=vault_pct)
         if not result.get("ok"):
             return False            # already set up; never overwrite
         self.farm.set_setting("watcher_first_run_note",
@@ -3691,8 +3769,12 @@ class Window(QMainWindow):
         elif any(w in low for w in ("unpause", "resume", "turn on",
                                     "switch on", "start")):
             if not farm.get_setting("dyn_vault_pct"):
-                farm.set_setting("dyn_vault_pct", "25")
-                farm.set_setting("vault_pct_origin", "default")
+                # No percent on record: the percent in force is
+                # Joshua's 75%, recorded as his -- never an
+                # invented 25% "assistant's default".
+                farm.set_setting("dyn_vault_pct",
+                                 "%g" % JOSHUA_VAULT_PCT)
+                farm.set_setting("vault_pct_origin", "joshua")
             farm.set_setting("vault_pct_chosen", "1")
             answer = "Done. " + vault_status(farm)["plain"]
         elif any(w in low for w in ("pause", "turn off", "switch off",

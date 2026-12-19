@@ -110,7 +110,7 @@ def _path(data_dir):
 
 def _load(data_dir):
     try:
-        out = json.loads(_path(data_dir).read_text())
+        out = json.loads(_path(data_dir).read_text(encoding="utf-8"))
         return out if isinstance(out, dict) else {}
     except Exception:
         return {}
@@ -120,7 +120,7 @@ def _save(data_dir, whole):
     path = _path(data_dir)
     path.parent.mkdir(parents=True, exist_ok=True)
     tmp = path.with_name(path.name + ".tmp")
-    tmp.write_text(json.dumps(whole, indent=1) + "\n")
+    tmp.write_text(json.dumps(whole, indent=1) + "\n", encoding="utf-8")
     os.replace(tmp, path)
 
 

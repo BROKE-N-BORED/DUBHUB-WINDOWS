@@ -17,6 +17,14 @@ sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 
 
 def main(argv):
+    # Status text can carry a path the console codepage cannot
+    # encode; a print crash must not turn a finished install
+    # into a failed one.
+    for stream in (sys.stdout, sys.stderr):
+        try:
+            stream.reconfigure(errors="replace")
+        except Exception:
+            pass
     from agent_farm import watcher
     app_dir = os.path.dirname(os.path.abspath(__file__))
     install_root = os.path.dirname(app_dir)

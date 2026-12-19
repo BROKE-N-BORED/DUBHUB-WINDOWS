@@ -156,8 +156,15 @@ class GovernorTests(unittest.TestCase):
         outs = G.evaluate_all(self.farm, self.now)
         self.assertEqual([o["lane"] for o in outs],
                          ["kalshi", "polymarket", "coins"])
-        self.assertEqual(G.PER_TRADE_CAP, 0.05)
-        self.assertEqual(G.EVENT_GROUP_CAP, 0.10)
+        # v2.4.0: the fixed 5% / 10% caps are GONE as governing
+        # constants (Joshua's order). They survive only as the
+        # allocation analyst's starting priors in allocation.py,
+        # adjustable per platform from graded evidence.
+        self.assertFalse(hasattr(G, "PER_TRADE_CAP"))
+        self.assertFalse(hasattr(G, "EVENT_GROUP_CAP"))
+        from agent_farm import allocation as A
+        self.assertEqual(A.PRIOR_MAX_RISK_FRACTION, 0.05)
+        self.assertEqual(A.PRIOR_GROUP_FRACTION, 0.10)
         rows = self.farm.q("SELECT lane FROM governor_state "
                            "ORDER BY lane")
         self.assertEqual(len(rows), 3)

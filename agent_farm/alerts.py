@@ -211,7 +211,7 @@ def desktop_notify(title, body, runner=None, which=None):
            _clean(title, 120) or TITLE, _clean(body, 400)]
     try:
         done = (runner or subprocess.run)(
-            cmd, capture_output=True, text=True,
+            cmd, capture_output=True, text=True, errors="replace",
             timeout=NOTIFY_TIMEOUT)
     except Exception as e:
         return {"status": "failed",

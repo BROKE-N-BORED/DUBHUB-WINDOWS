@@ -1980,6 +1980,15 @@ def load_learning(farm, now=None):
     out["accuracy_cards"] = _accuracy_cards(
         acc, out.get("cause_lines"), out.get("lane_rows"), model,
         fees=fees)
+    # Own-past tracking (accuracy.py): is each platform calling
+    # better than its own previous trades?  One plain card a
+    # platform, headline = improvement over its own past, the
+    # market price's score underneath as the honesty check.
+    try:
+        from .accuracy import tracking_cards
+        out["tracking_cards"] = tracking_cards(farm, now)
+    except Exception:
+        out["tracking_cards"] = []
     # The learning map: the same record as nodes and real recorded
     # influence -- sources it read, patterns it found and changed,
     # and finished trades whose result changed the next pick.  A
@@ -2003,12 +2012,32 @@ def load_learning(farm, now=None):
                         "count": s.get("count"),
                         "lane": _map_lane(s.get("name"))})
     patterns = []
+    _since = {}
+    try:
+        from .accuracy import results_since as _results_since
+    except Exception:
+        _results_since = None
     for c in out.get("cards") or []:
-        patterns.append({
-            "name": c.get("name"), "lane": _map_lane(c.get("name")),
+        lane = _map_lane(c.get("name"))
+        entry = {
+            "name": c.get("name"), "lane": lane,
             "found": list(c.get("pattern_lines") or []),
             "changed": list(c.get("change_lines") or []),
-            "changed_text": c.get("changed") or ""})
+            "changed_text": c.get("changed") or ""}
+        # Results since this change, from the tracking record:
+        # what the lane's graded chances did after the review
+        # that made the change.  One computation per lane.
+        if _results_since is not None and review.get("ts") \
+                and lane in ("kalshi", "polymarket", "coins"):
+            if lane not in _since:
+                try:
+                    _since[lane] = _results_since(
+                        farm, lane, review["ts"], now)
+                except Exception:
+                    _since[lane] = ""
+            if _since.get(lane):
+                entry["results_since"] = _since[lane]
+        patterns.append(entry)
     touched = []
     for t in out.get("trades") or []:
         touched.append({
@@ -2024,6 +2053,18 @@ def load_learning(farm, now=None):
                   "touched": touched[:6],
                   "verdicts": {c.get("lane"): c.get("verdict")
                                for c in out["accuracy_cards"]}}
+    # The v2.4.0 graph: per-platform nodes and recorded-
+    # influence edges only, built by learning_map.build_map
+    # from the same records (learning adjustments, allocation
+    # adjustments, picks' saved numbers, reviews).  The legacy
+    # "map" above stays for the consumers that read it; the
+    # Learning screen and the phone render this graph.
+    try:
+        from .learning_map import build_map
+        out["map_graph"] = build_map(farm, now)
+    except Exception:
+        out["map_graph"] = {"platforms": {}, "events": [],
+                            "ts": now}
     # The variables inventory and the brain library, counted from
     # the same record.  Guarded: a missing table shows as missing,
     # never as a crash and never as invented rows.

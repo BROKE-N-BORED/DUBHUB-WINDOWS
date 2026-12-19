@@ -392,6 +392,152 @@ class WatcherLoop(unittest.TestCase):
         self.assertEqual(s["last_check"], self.now)
 
 
+class PolymarketGuaranteedTurn(unittest.TestCase):
+    """The watcher loop owes a due Polymarket lane its turn.
+
+    The minute tail offers the lane only a quiet slot with at
+    least POLYMARKET_MIN_LEFT_SECONDS still in hand, so a minute
+    check that eats the whole minute, every minute, starved the
+    lane outright -- live on XP 2026-12-19, zero attempts in over
+    three hours while due the whole time. These tests drive the
+    real loop with a hungry fake poll and a fake
+    polymarket_between_polls that keeps the real function's gate
+    (too little room is no offer at all) and, when offered room,
+    answers like a completed check and advances the lane's own
+    last_check. No network anywhere: the fake never runs the
+    lane, it only records the offers.
+    """
+
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.data = Path(self.tmp.name) / "data"
+        self.farm = Farm(self.data)
+        qualify_test_strategies(self.farm)  # test proof fixture
+        self.now = 1_800_000_000.0
+        self.clock = [self.now]
+        self.polls = []
+        self.result = SimpleNamespace(skipped="", errors=[],
+                                      snapshot={"ts": self.now})
+        self.farm.trading.recording_poll = self._poll
+        # History between minutes is faked too: no watcher test
+        # may ever reach a network for it.
+        self.farm.trading.history_due_slice = (
+            lambda **kw: {"kalshi_requests": 0, "skipped": True,
+                          "detail": "not due"})
+        self.farm.set_setting("trading_recording", "1")
+        self.calls = []
+        self.offers = []
+        patcher = mock.patch.object(
+            watcher, "polymarket_between_polls", self._between)
+        patcher.start()
+        self.addCleanup(patcher.stop)
+
+    def tearDown(self):
+        self.farm.db.close()
+        self.tmp.cleanup()
+
+    def _poll(self, now=None):
+        self.polls.append(now)
+        return self.result
+
+    def _hungry_poll(self, now=None):
+        # A minute check that eats the whole minute and more, so
+        # the tail that follows it has nothing left to offer.
+        self.polls.append(now)
+        self.clock[0] += 75.0
+        return self.result
+
+    def _between(self, farm, seconds_left, now=None, lane=None):
+        self.calls.append(seconds_left)
+        if seconds_left < watcher.POLYMARKET_MIN_LEFT_SECONDS:
+            return None
+        self.offers.append(seconds_left)
+        self._lane_state(last_check=now)
+        return {"lane": "polymarket", "ok": True, "requests": 1,
+                "status": "ok", "text": "fake Polymarket check"}
+
+    def _lane_state(self, **fields):
+        from agent_farm.polymarket import PolymarketLane
+        PolymarketLane(self.farm)     # ensure the state row exists
+        for key, value in fields.items():
+            self.farm.ex(
+                "UPDATE polymarket_state SET %s=? WHERE id=1" % key,
+                (value,))
+
+    def _run(self, cycles):
+        return watcher.run_watcher(
+            farm=self.farm, clock=lambda: self.clock[0],
+            sleeper=lambda s: self.clock.__setitem__(
+                0, self.clock[0] + s),
+            max_cycles=cycles)
+
+    def test_hungry_minutes_still_offer_the_lane_its_turn(self):
+        # (a) Every minute check eats the whole minute, so the
+        # tail can never afford the lane -- yet a due lane is
+        # still offered its run, at its own five-minute cadence:
+        # nine tailed 75-second cycles (the tenth breaks before
+        # its tail, as the loop's last cycle always does) carry
+        # exactly three offers, each with the guaranteed window,
+        # none from the tail.
+        self.farm.trading.recording_poll = self._hungry_poll
+        out = self._run(10)
+        self.assertEqual(out["cycles"], 10)
+        self.assertEqual(len(self.calls), 12)   # 9 tail + 3 turns
+        tail_calls = [c for c in self.calls
+                      if c != watcher.POLYMARKET_GUARANTEED_SECONDS]
+        self.assertTrue(tail_calls)
+        self.assertTrue(all(
+            c < watcher.POLYMARKET_MIN_LEFT_SECONDS
+            for c in tail_calls))
+        self.assertEqual(
+            self.offers,
+            [watcher.POLYMARKET_GUARANTEED_SECONDS] * 3)
+
+    def test_a_paused_lane_is_never_offered_a_run(self):
+        # (b) Inside its own timed pause the lane is not due, so
+        # the guaranteed turn offers nothing -- the pause is the
+        # lane's, and no scheduling change routes around it.
+        self._lane_state(paused_until=self.now + 3600)
+        self.assertIsNone(watcher.polymarket_guaranteed_turn(
+            self.farm, now=self.now))
+        self.farm.trading.recording_poll = self._hungry_poll
+        self._run(3)
+        self.assertEqual(self.offers, [])
+        self.assertTrue(all(
+            c < watcher.POLYMARKET_MIN_LEFT_SECONDS
+            for c in self.calls))
+
+    def test_emergency_stop_and_lane_off_block_the_turn(self):
+        # (c) Stopped is stopped: neither the farm-wide Emergency
+        # Stop nor the lane's own switch off is offered a turn,
+        # however hungry the minutes around it are.
+        self.farm.set_setting("farm_stopped", "1")
+        self.assertIsNone(watcher.polymarket_guaranteed_turn(
+            self.farm, now=self.now))
+        self.farm.trading.recording_poll = self._hungry_poll
+        self._run(3)
+        self.assertEqual(self.offers, [])
+        self.farm.set_setting("farm_stopped", "0")
+        self.farm.set_setting("polymarket_off", "1")
+        self.assertIsNone(watcher.polymarket_guaranteed_turn(
+            self.farm, now=self.now))
+
+    def test_a_tail_offer_is_not_doubled_and_not_due_is_none(self):
+        # (d) A light minute: the tail offers the lane itself, as
+        # it always has, and the loop adds no second offer on top.
+        out = self._run(3)   # two tailed cycles, then the break
+        self.assertEqual(out["cycles"], 3)
+        self.assertEqual(self.offers, [60.0, 60.0])
+        self.assertNotIn(watcher.POLYMARKET_GUARANTEED_SECONDS,
+                         self.calls)
+        # And a lane that is not due is owed nothing, directly.
+        self._lane_state(last_check=self.now)
+        calls_before = len(self.calls)
+        self.assertIsNone(watcher.polymarket_guaranteed_turn(
+            self.farm, now=self.now + 60))
+        self.assertEqual(len(self.calls), calls_before)
+
+
 class InstallerWatcher(unittest.TestCase):
     def setUp(self):
         path = Path(__file__).parent.parent / "installer.py"

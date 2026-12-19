@@ -86,6 +86,11 @@ CREATE TABLE IF NOT EXISTS pick_team_checks(
   decision TEXT, reason TEXT, numbers_json TEXT);
 CREATE INDEX IF NOT EXISTS pick_team_checks_pick
   ON pick_team_checks(pick_id, ts);
+CREATE TABLE IF NOT EXISTS process_events(
+  id INTEGER PRIMARY KEY, ts REAL, process TEXT, platform TEXT,
+  market_key TEXT, decision TEXT, reason TEXT, payload TEXT);
+CREATE INDEX IF NOT EXISTS process_events_process
+  ON process_events(process, ts);
 """
 
 
@@ -97,6 +102,26 @@ def ensure_schema(farm):
         return
     farm.db.executescript(SCHEMA)
     farm._arch_schema_done = True
+
+
+def record_process_event(farm, process, decision, reason, platform=None,
+                         market_key=None, payload=None, now=None):
+    """Write why a process stopped, waited, skipped or failed.
+
+    This is the traceability record for work that does not naturally
+    produce a pick, refusal or lane heartbeat.  The reason is stored
+    verbatim at the point the process makes the decision; callers pass
+    the value/evidence that caused it rather than a generic label.
+    Recording must never mask the original outcome, so callers in an
+    exception path may use this directly and inspect the returned id.
+    """
+    now = time.time() if now is None else now
+    ensure_schema(farm)
+    return farm.ex(
+        "INSERT INTO process_events(ts, process, platform, market_key,"
+        " decision, reason, payload) VALUES(?,?,?,?,?,?,?)",
+        (now, str(process), platform, market_key, str(decision),
+         str(reason), json.dumps(payload or {}, default=str)))
 
 
 def _lane_rows(farm, platform):
@@ -288,7 +313,22 @@ class AnalyzerTeam:
                 self.farm, (feats or {}).get("distance_vol_units"),
                 seconds_left, snap.get("yes_ask"), now)
             return feats, pred
-        except Exception:
+        except Exception as exc:
+            reason = ("Kalshi analytics did not run for %s: %s: %s. "
+                      "The candidate was judged without the analytics "
+                      "block, and this failure is recorded instead of "
+                      "being mistaken for 'no model view'."
+                      % ((window or {}).get("ticker"), type(exc).__name__,
+                         exc))
+            try:
+                record_process_event(
+                    self.farm, "analyzer_team.analytics", "error", reason,
+                    platform=self.platform,
+                    market_key=(window or {}).get("ticker"),
+                    payload={"error_type": type(exc).__name__,
+                             "error": str(exc)}, now=now)
+            except Exception:
+                pass
             return None, None
 
     def wide_adjustment(self, candidate, now=None):
@@ -335,8 +375,21 @@ class AnalyzerTeam:
                                           side="yes",
                                           seconds_left=r.get(
                                               "seconds_left"), now=now)
-                except Exception:
-                    band = None
+                except Exception as exc:
+                    reason = ("Kalshi calibration did not run for %s: "
+                              "%s: %s. The saved market price was still "
+                              "analyzed, with no calibrated chance "
+                              "invented." % (r["ticker"],
+                                             type(exc).__name__, exc))
+                    band = {"calibration_error": reason}
+                    try:
+                        record_process_event(
+                            farm, "analyzer_team.refresh", "error", reason,
+                            platform=self.platform, market_key=r["ticker"],
+                            payload={"error_type": type(exc).__name__,
+                                     "error": str(exc)}, now=now)
+                    except Exception:
+                        pass
                 self._store(r["ticker"], None, r["yes_ask"], band,
                             "kalshi_snapshots", now)
                 made += 1
@@ -354,8 +407,22 @@ class AnalyzerTeam:
                     band = self.calibrate(r["best_ask"],
                                           price=r["best_ask"],
                                           side="yes", now=now)
-                except Exception:
-                    band = None
+                except Exception as exc:
+                    reason = ("Polymarket calibration did not run for "
+                              "%s: %s: %s. The saved market price was "
+                              "still analyzed, with no calibrated chance "
+                              "invented." % (r["market_id"],
+                                             type(exc).__name__, exc))
+                    band = {"calibration_error": reason}
+                    try:
+                        record_process_event(
+                            farm, "analyzer_team.refresh", "error", reason,
+                            platform=self.platform,
+                            market_key=r["market_id"],
+                            payload={"error_type": type(exc).__name__,
+                                     "error": str(exc)}, now=now)
+                    except Exception:
+                        pass
                 self._store(r["market_id"], None, r["best_ask"],
                             band, "polymarket_orderbooks", now)
                 made += 1
@@ -408,16 +475,37 @@ class PickerTeam:
         dist = CoordinatorCompiler(farm).latest_distribution(
             self.platform, "picker", now)
         if dist is None:
-            return {"decision": "wait",
-                    "reason": "no fresh compiled snapshot from the "
-                              "coordinator for this platform yet"}
+            reason = ("Picker waited for %s: no fresh compiled snapshot "
+                      "from the coordinator for the %s platform was in "
+                      "the record at this check, so no pick was judged "
+                      "from uncompiled data." % (market_key, self.platform))
+            did = farm.ex(
+                "INSERT INTO picker_decisions(platform, market_key, ts,"
+                " analysis_id, compilation_id, decision, reason, payload)"
+                " VALUES(?,?,?,?,?,?,?,?)",
+                (self.platform, market_key, now, None, None, "wait",
+                 reason, json.dumps(
+                     {"blocked_by": "missing_fresh_coordinator_distribution"},
+                     default=str)))
+            return {"id": did, "decision": "wait", "reason": reason}
         analysis = AnalyzerTeam(farm, self.platform).latest(
             market_key, now)
         if analysis is None:
-            return {"decision": "wait",
-                    "reason": "the %s analyzer team has no fresh "
-                              "analysis of %s" % (self.platform,
-                                                  market_key)}
+            reason = ("Picker waited for %s: the %s analyzer team has no "
+                      "fresh analysis of this market in the record at "
+                      "this check, so the picker judged nothing from "
+                      "stale analysis." % (market_key, self.platform))
+            did = farm.ex(
+                "INSERT INTO picker_decisions(platform, market_key, ts,"
+                " analysis_id, compilation_id, decision, reason, payload)"
+                " VALUES(?,?,?,?,?,?,?,?)",
+                (self.platform, market_key, now, None,
+                 dist.get("compilation_id"), "wait", reason,
+                 json.dumps({"blocked_by": "missing_fresh_analysis",
+                             "compilation_id": dist.get("compilation_id")},
+                            default=str)))
+            return {"id": did, "decision": "wait", "reason": reason,
+                    "compilation_id": dist.get("compilation_id")}
         prob = analysis.get("calibrated_prob")
         if prob is None:
             prob = analysis.get("market_prob")
@@ -602,6 +690,18 @@ def coordinator_cycle(farm, now=None):
             analyses[p] = AnalyzerTeam(farm, p).refresh(now)
         except Exception as e:
             analyses[p] = {"error": "%s: %s" % (type(e).__name__, e)}
+            try:
+                record_process_event(
+                    farm, "coordinator_cycle.analyzer_refresh", "error",
+                    "The %s analyzer team's refresh failed in the "
+                    "coordinator cycle: %s: %s. Its stored analyses were "
+                    "not refreshed this cycle; pickers can only use a "
+                    "still-fresh earlier analysis or record a wait."
+                    % (p, type(e).__name__, e), platform=p,
+                    payload={"error_type": type(e).__name__,
+                             "error": str(e)}, now=now)
+            except Exception:
+                pass
     # Each platform's PICKER team now decides, from the fresh
     # distribution and the analyzer's stored analyses: one
     # recorded decision per analyzed market (take/skip). Turning
@@ -618,6 +718,17 @@ def coordinator_cycle(farm, now=None):
                             for r in rows]
         except Exception as e:
             decisions[p] = {"error": "%s: %s" % (type(e).__name__, e)}
+            try:
+                record_process_event(
+                    farm, "coordinator_cycle.picker_decisions", "error",
+                    "The %s picker team's decision pass failed in the "
+                    "coordinator cycle: %s: %s. No picker decision was "
+                    "invented for this platform in this cycle."
+                    % (p, type(e).__name__, e), platform=p,
+                    payload={"error_type": type(e).__name__,
+                             "error": str(e)}, now=now)
+            except Exception:
+                pass
     teams = ensure_pick_teams(farm, now)
     # Every non-Kalshi open pick's own team judges it on this
     # cycle from the analyzer's fresh analysis (Kalshi pick teams
@@ -628,8 +739,22 @@ def coordinator_cycle(farm, now=None):
         try:
             PickTeam(farm, r).watch_saved(now)
             checks += 1
-        except Exception:
-            pass
+        except Exception as exc:
+            try:
+                record_process_event(
+                    farm, "coordinator_cycle.pick_team_watch", "error",
+                    "Pick %s's own team could not complete its saved-data "
+                    "watch in this coordinator cycle: %s: %s. The pick "
+                    "was not judged on partial work; the failure and the "
+                    "pick it belongs to are recorded here."
+                    % (r.get("id"), type(exc).__name__, exc),
+                    platform=LANE_PLATFORM.get(r.get("lane"), r.get("lane")),
+                    market_key=r.get("symbol"),
+                    payload={"pick_id": r.get("id"),
+                             "error_type": type(exc).__name__,
+                             "error": str(exc)}, now=now)
+            except Exception:
+                pass
     return {"compilation_id": compilation["id"],
             "picker_decisions": decisions,
             "pick_team_checks": checks,
@@ -656,12 +781,55 @@ def history_cycle(farm, now=None):
                            % (now - last)}
     farm.set_setting("history_last_cycle", str(now))
     out = {"ran": True, "ts": now}
+
+    def _record_error(process, exc):
+        reason = ("The history/records crew's %s step failed: %s: %s. "
+                  "That step made no correction this pass; the failure "
+                  "is recorded here instead of only being returned to a "
+                  "caller that may not save it."
+                  % (process, type(exc).__name__, exc))
+        try:
+            record_process_event(
+                farm, "history_cycle." + process, "error", reason,
+                payload={"error_type": type(exc).__name__,
+                         "error": str(exc)}, now=now)
+        except Exception:
+            pass
+        return "%s: %s" % (type(exc).__name__, exc)
+
     try:
         from .learning import learning_cycle, run_librarian
         out["learning"] = learning_cycle(farm, now)
         out["librarian"] = run_librarian(farm, now)
     except Exception as e:
-        out["error"] = "%s: %s" % (type(e).__name__, e)
+        out["error"] = _record_error("learning_and_librarian", e)
+    try:
+        from . import allocation
+        out["allocation"] = allocation.review_all(farm, now)
+    except Exception as e:
+        out["allocation_error"] = _record_error("allocation_review", e)
+    try:
+        from . import edge
+        out["edge"] = edge.review_all(farm, now)
+    except Exception as e:
+        out["edge_error"] = _record_error("edge_review", e)
+    try:
+        from . import governor
+        out["governor"] = governor.review_all(farm, now)
+    except Exception as e:
+        out["governor_error"] = _record_error("governor_review", e)
+    error_keys = [k for k in out if k == "error" or k.endswith("_error")]
+    try:
+        record_process_event(
+            farm, "history_cycle", "completed_with_errors" if error_keys
+            else "completed",
+            ("History/records pass finished with recorded failures in: "
+             + ", ".join(error_keys) + ".") if error_keys else
+            "History/records pass finished: learning, allocation, edge "
+            "and governor reviews each ran or recorded why they did not.",
+            payload={"error_keys": error_keys}, now=now)
+    except Exception:
+        pass
     return out
 
 

@@ -26,6 +26,21 @@ from agent_farm import governor  # noqa: E402
 LIMITS = {"allowance": 1000}
 
 
+def _pin_kalshi(farm):
+    """v2.4.0 per-platform accounts: both farms in a comparison
+    must back Kalshi with the same starting balance, or the
+    migration's volume split (not the governor) drives the
+    sizes. Kalshi gets the whole pot; the others zero."""
+    farm.ex("CREATE TABLE IF NOT EXISTS platform_accounts("
+            "platform TEXT PRIMARY KEY, start REAL NOT NULL,"
+            "ts REAL NOT NULL)")
+    for p, amt in (("kalshi", 1000.0), ("polymarket", 0.0),
+                   ("coins", 0.0)):
+        farm.ex("INSERT INTO platform_accounts(platform,start,ts)"
+                " VALUES(?,?,?) ON CONFLICT(platform) DO UPDATE"
+                " SET start=excluded.start", (p, amt, 0.0))
+
+
 def _seed_skill(farm, now, model_good=True):
     """60 settled windows: the market said 50% on every one
     (snapshot ask), half came up yes.  Our model's graded picks
@@ -113,6 +128,7 @@ class GovernorSizingTests(unittest.TestCase):
 
     def test_drawdown_tapers_without_a_daily_stop(self):
         tmp, farm, _p, now = make(False)
+        _pin_kalshi(farm)
         try:
             # Peak +$100, then -$60 of losses: 6% drawdown on the
             # $1,000 allowance; the taper starts at the first
@@ -135,6 +151,7 @@ class GovernorSizingTests(unittest.TestCase):
             self.assertAlmostEqual(verdict["multiplier"], 0.64,
                                    places=6)
             clean_tmp, clean, _cp, clean_now = make(False)
+            _pin_kalshi(clean)
             try:
                 full = allocate([cand()], LIMITS, farm=clean,
                                 now=clean_now)[0]

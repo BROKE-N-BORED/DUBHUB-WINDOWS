@@ -14,7 +14,7 @@ order. Public read-only data and paper money only. The Kalshi paper
 book never mixes with production or template money.
 """
 from .timeutil import (format_time as _local_time, local_date,
-                      local_datetime, parse_saved_time)
+                      local_datetime, parse_saved_time, saved_stamp)
 from .platform_layer import lock_handle, unlock_handle
 import bisect
 import contextlib
@@ -36,6 +36,7 @@ from pathlib import Path
 
 from .control import (entries_held, hold_reason, kalshi_variant_id,
                       paper_capital_verdict)
+from . import https_ctx
 
 KALSHI_BASE = "https://external-api.kalshi.com/trade-api/v2"
 SERIES = "KXBTC15M"
@@ -254,6 +255,10 @@ COMPARE_EDGES_PCT = (0, 2, 5, 8)
 # Named paper setups. Nothing is pre-picked: these are clear choices
 # with their numbers shown, and the evidence beside them in the app
 # is computed from the history on this computer, never hardcoded.
+# The min_edge_pct / entry_minutes_left in each preset are PRIORS:
+# once a setup is live, the edge analyst (edge.py) owns those two
+# values and moves them from graded evidence; picking a setup by
+# hand re-seeds them and the analyst adopts the new values.
 SETUPS = [
     {"name": "Careful Learner",
      "blurb": "Only trades when the price looks clearly better "
@@ -402,7 +407,7 @@ def http_get_json(url, timeout=15):
     req = urllib.request.Request(url, headers={
         "User-Agent": "Agent-Farm/1.3 (read-only public data)",
         "Accept": "application/json"})
-    with urllib.request.urlopen(req, timeout=timeout) as r:
+    with https_ctx.urlopen(req, timeout=timeout) as r:
         return json.loads(r.read().decode("utf-8"))
 
 
@@ -521,7 +526,7 @@ class RateLimitedGetter:
         if not self.state_path:
             yield; return
         self.state_path.parent.mkdir(parents=True, exist_ok=True)
-        handle = open(str(self.state_path) + ".lock", "a+")
+        handle = open(str(self.state_path) + ".lock", "a+", encoding="utf-8")
         try:
             lock_handle(handle)
             yield
@@ -532,7 +537,7 @@ class RateLimitedGetter:
         if not self.state_path or not self.state_path.exists():
             return
         try:
-            d = json.loads(self.state_path.read_text() or "{}")
+            d = json.loads(self.state_path.read_text(encoding="utf-8") or "{}")
         except Exception:
             return
         self._kalshi_requests = []
@@ -557,7 +562,7 @@ class RateLimitedGetter:
             "requests": self._kalshi_requests[-400:],
             "paused_until": self.kalshi_paused_until,
             "streak": self.kalshi_429_streak,
-            "last_429": self._last_429}))
+            "last_429": self._last_429}), encoding="utf-8")
         tmp.replace(self.state_path)
 
     def refresh_kalshi_state(self):
@@ -1944,7 +1949,7 @@ class TradingHive:
             "INSERT INTO approvals(kind,detail,payload,created) "
             "VALUES('trade_exit',?,?,?)",
             (detail, json.dumps(payload, default=str),
-             local_datetime(now).strftime("%Y-%m-%d %H:%M:%S %Z")))
+             saved_stamp(now)))
         self.audit("exit_approval", detail, payload, ts=now)
         return {"approval_id": approval_id, "created": True,
                 "updated": False, "changed": True,
@@ -2047,14 +2052,21 @@ class TradingHive:
         gated by Ask-me-first/auto-kill selection. STOP/KILL is
         manual/emergency only and lives in kill_trade_by_joshua."""
         kind = kind or trade_type
-        permission = self.exit_permission(trade, lane, kind)
-        return dict(permission, action="exit", approval_id=None,
-                    approval_created=False, approval_changed=False,
-                    first_requested_ts=None, fallback=None,
-                    planned_sell=True,
-                    text="Planned sell: this trade's own plan says "
-                         "sell, so it sells automatically in paper. "
-                         "This is not a manual or emergency kill.")
+        # The sell path reads NO permission record at all (sweep,
+        # 2026-12-19): the old Ask-me-first/auto-kill table cannot
+        # gate, delay or even describe a planned sell. The fields
+        # below stay only so pick records keep their shape; their
+        # values state the fact, not a permission that was read.
+        return {"permission": "planned_sell", "label": "Planned sell",
+                "selected": False, "source": "the trade's own plan",
+                "key": None, "auto": True,
+                "action": "exit", "approval_id": None,
+                "approval_created": False, "approval_changed": False,
+                "first_requested_ts": None, "fallback": None,
+                "planned_sell": True,
+                "text": "Planned sell: this trade's own plan says "
+                        "sell, so it sells automatically in paper. "
+                        "This is not a manual or emergency kill."}
 
     def kill_trade_by_joshua(self, trade, *, now=None,
                              by_joshua=False):
@@ -4195,7 +4207,7 @@ class TradingHive:
         # operating system frees the lock if a process dies, so
         # it can never wedge recording off.
         handle = open(Path(self.farm.data_dir) / "recording-poll.lock",
-                      "a+")
+                      "a+", encoding="utf-8")
         try:
             lock_handle(handle, nonblocking=True)
         except BlockingIOError:

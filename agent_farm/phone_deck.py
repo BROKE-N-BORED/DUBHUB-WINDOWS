@@ -24,6 +24,7 @@ thread; this module never touches the farm itself. Paper only.
 from __future__ import annotations
 
 import ipaddress
+import os
 import json
 import math
 import re
@@ -35,6 +36,16 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from urllib.parse import parse_qs, urlparse
 
 __all__ = ["PhoneDeck", "DeckError", "project_state", "lan_ip", "PAGE"]
+
+class _DeckServer(ThreadingHTTPServer):
+    # ThreadingHTTPServer sets SO_REUSEADDR.  On POSIX that only
+    # rebinds a port in TIME_WAIT; on Windows it lets a second
+    # server bind a port that is already live, which would defeat
+    # the port-retry loop below (two decks, unpredictable
+    # delivery).  Windows therefore binds without reuse.
+    allow_reuse_address = os.name != "nt"
+    daemon_threads = True
+
 
 DEFAULT_PORT = 8766
 PORT_TRIES = 10            # 8766, then the next few if one is held
@@ -340,6 +351,15 @@ def project_state(state):
                  "lines": [_text(x, 220) for x in
                            _list(_dict(c).get("lines"), 5)]}
                 for c in _list(learn.get("accuracy_cards"), 4)],
+            # Own-past tracking cards, same plain lines as the
+            # PC: each platform against its own earlier self.
+            "tracking_cards": [
+                {"lane": _text(_dict(c).get("lane"), 20),
+                 "label": _text(_dict(c).get("label"), 40),
+                 "verdict": _text(_dict(c).get("verdict"), 120),
+                 "lines": [_text(x, 220) for x in
+                           _list(_dict(c).get("lines"), 5)]}
+                for c in _list(learn.get("tracking_cards"), 3)],
             "cause_lines": [_text(x, 200) for x in
                             _list(learn.get("cause_lines"), 4)],
             # The learning map as a phone list: same nodes, same
@@ -352,7 +372,8 @@ def project_state(state):
                 "patterns": [{"name": _text(_dict(x).get("name"), 80),
                               "lane": _text(_dict(x).get("lane"), 20),
                               "found": [_text(y, 200) for y in _list(_dict(x).get("found"), 3)],
-                              "changed": [_text(y, 160) for y in _list(_dict(x).get("changed"), 3)]}
+                              "changed": [_text(y, 160) for y in _list(_dict(x).get("changed"), 3)],
+                              "results_since": _text(_dict(x).get("results_since"), 300)}
                              for x in _list(_dict(learn.get("map")).get("patterns"), 6)],
                 "touched": [{"title": _text(_dict(x).get("title"), 90),
                              "lane": _text(_dict(x).get("lane"), 20),
@@ -360,8 +381,42 @@ def project_state(state):
                              "next_short": _text(_dict(x).get("next_short"), 160)}
                             for x in _list(_dict(learn.get("map")).get("touched"), 6)],
             },
+            # The v2.4.0 learning graph: the same per-platform
+            # nodes and recorded-influence edges the PC map
+            # draws, with each node's full detail so a tap on
+            # the phone shows the same plain words.  Capped per
+            # platform; edges to dropped nodes are dropped too.
+            "map_graph": _project_map_graph(learn.get("map_graph")),
         },
     }
+
+
+def _project_map_graph(graph):
+    graph = _dict(graph)
+    platforms = {}
+    for name in ("kalshi", "polymarket", "coins"):
+        slot = _dict(_dict(graph.get("platforms")).get(name))
+        nodes = [{"id": _text(_dict(x).get("id"), 60),
+                  "kind": _text(_dict(x).get("kind"), 20),
+                  "title": _text(_dict(x).get("title"), 80),
+                  "sub": _text(_dict(x).get("sub"), 120),
+                  "detail": _text(_dict(x).get("detail"), 900),
+                  "ts": _num(_dict(x).get("ts"))}
+                 for x in _list(slot.get("nodes"), 22)]
+        keep = {n["id"] for n in nodes}
+        edges = [[_text(e[0], 60), _text(e[1], 60)]
+                 for e in _list(slot.get("edges"), 40)
+                 if isinstance(e, (list, tuple)) and len(e) == 2
+                 and _text(e[0], 60) in keep
+                 and _text(e[1], 60) in keep]
+        platforms[name] = {"nodes": nodes, "edges": edges}
+    events = [{"ts": _num(_dict(x).get("ts")),
+               "kind": _text(_dict(x).get("kind"), 20),
+               "platform": _text(_dict(x).get("platform"), 20),
+               "node_id": _text(_dict(x).get("node_id"), 60),
+               "label": _text(_dict(x).get("label"), 160)}
+              for x in _list(graph.get("events"), 10)]
+    return {"platforms": platforms, "events": events}
 
 
 # -- the phone page -------------------------------------------------------
@@ -419,6 +474,11 @@ button { font: inherit; color: #eafff3; cursor: pointer; border-radius: 11px; pa
   background: linear-gradient(180deg, rgba(225,255,244,.30), rgba(22,58,56,.9)); }
 button:active { transform: translateY(1px); }
 button:disabled { opacity: .55; }
+.mapnode { display: block; width: 100%; text-align: left; margin: 6px 0 0;
+  padding: 9px 12px; font-size: 14.5px; }
+.mapdetail { white-space: pre-wrap; overflow-wrap: anywhere; margin: 12px 0 2px;
+  padding: 11px 12px; border-radius: 11px; font-size: 14.5px; color: #eef4e7;
+  border: 1px solid rgba(150,240,218,.35); background: rgba(4,12,13,.8); }
 #ask-row { display: flex; gap: 8px; }
 #ask-text { flex: 1; min-width: 0; font: inherit; color: #eef4e7; padding: 10px 12px; border-radius: 11px;
   border: 1px solid rgba(150,240,218,.35); background: rgba(4,12,13,.8); }
@@ -657,22 +717,65 @@ function learningCard() {
       d.cause_lines.forEach(function (l) { para(c, "• " + l, "note"); });
     }
   }
-  var mp = d.map || {};
-  if ((mp.sources || []).length || (mp.patterns || []).length) {
-    sub("Learning map — what feeds what");
-    para(c, "Coordinator (shared top) feeds every lane. Lines stay inside one platform.", "note");
-    (mp.sources || []).forEach(function (x) {
-      para(c, "Data · " + x.name + " — " + count(x.count) + " saved", "note");
+  if ((d.tracking_cards || []).length) {
+    sub("8 · Beating its own past");
+    para(c, "Each platform against its own earlier self; the market price is only the honesty check underneath.", "note");
+    d.tracking_cards.forEach(function (card) {
+      para(c, card.label + (card.verdict ? " — " + card.verdict : ""));
+      (card.lines || []).forEach(function (l) { para(c, l, "note"); });
     });
-    (mp.patterns || []).forEach(function (x) {
-      para(c, "Pattern · " + x.name);
-      (x.found || []).forEach(function (l) { para(c, l, "note"); });
-      (x.changed || []).forEach(function (l) { para(c, "Changed: " + l, "note"); });
+  }
+  var mg = d.map_graph || {};
+  var mgp = mg.platforms || {};
+  var mgNames = {kalshi: "Kalshi", polymarket: "Polymarket", coins: "Coins"};
+  var mgKinds = {source: "Data", analyst: "Analyst",
+                 adjustment: "Change", pick: "Pick touched"};
+  var mgAny = ["kalshi", "polymarket", "coins"].some(function (k) {
+    return ((mgp[k] || {}).nodes || []).length; });
+  if (mgAny) {
+    sub("Learning map — tap any box");
+    para(c, "One band per platform. A line exists only where a recorded change actually touched a pick. Tap a box for what it reviewed, what it found, what changed, and the results since.", "note");
+    var mgDetail = el("div", "mapdetail");
+    mgDetail.textContent = "Tap any box below.";
+    ["kalshi", "polymarket", "coins"].forEach(function (k) {
+      var slot = mgp[k] || {}, nodes = slot.nodes || [];
+      if (!nodes.length) return;
+      para(c, mgNames[k]);
+      var byId = {};
+      nodes.forEach(function (n) { byId[n.id] = n; });
+      var linked = {};
+      (slot.edges || []).forEach(function (e) {
+        (linked[e[0]] = linked[e[0]] || []).push(e[1]);
+        (linked[e[1]] = linked[e[1]] || []).push(e[0]);
+      });
+      ["source", "analyst", "adjustment", "pick"].forEach(function (kind) {
+        nodes.filter(function (n) { return n.kind === kind; })
+          .forEach(function (n) {
+            var b = el("button", "mapnode", (mgKinds[kind] || kind) +
+              " · " + n.title + (n.sub ? " — " + n.sub : ""));
+            b.addEventListener("click", function () {
+              var txt = n.detail || n.title;
+              var links = (linked[n.id] || []).map(function (id) {
+                return byId[id] ? byId[id].title : id; });
+              if (links.length)
+                txt += "\nLinked by a recorded influence to: " +
+                  links.join("; ") + ".";
+              else if (n.kind === "adjustment")
+                txt += "\nNo recorded line: nothing has carried " +
+                  "this change yet.";
+              mgDetail.textContent = txt;
+            });
+            c.appendChild(b);
+          });
+      });
     });
-    (mp.touched || []).forEach(function (x) {
-      para(c, "Pick touched · " + x.title + " — " + signed(x.pnl || 0) +
-        (x.next_short ? " · " + x.next_short : ""), "note");
-    });
+    c.appendChild(mgDetail);
+    if ((mg.events || []).length) {
+      sub("Newest learning events");
+      (mg.events || []).slice(0, 5).forEach(function (e) {
+        para(c, "• " + e.label, "note");
+      });
+    }
   }
   var t = d.latest_trade || {};
   if (t.ts) {
@@ -1231,7 +1334,7 @@ class PhoneDeck:
         last = None
         for candidate in tries:
             try:
-                server = ThreadingHTTPServer((self.host, candidate),
+                server = _DeckServer((self.host, candidate),
                                              Handler)
                 break
             except OSError as exc:

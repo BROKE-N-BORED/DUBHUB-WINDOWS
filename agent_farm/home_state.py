@@ -337,6 +337,33 @@ def _activity(db, tables, now, limit):
             for ts, kind, text in items[:limit]]
 
 
+def _platforms(db, tables, now):
+    """Per-platform paper accounts for the screens (v2.4.0):
+    each platform's own cash, in-trades and set-aside, from
+    money.platform_money. Guarded: any failure reads as no
+    platform data, never a broken Home."""
+    try:
+        from .money import platform_money
+        pm = platform_money(db, now)
+        if not pm:
+            return None
+        return {"migrated": pm["migrated"], "rows": pm["platforms"],
+                "totals": pm["totals"]}
+    except Exception:
+        return None
+
+
+def _refusals(db, tables, now):
+    """Why nothing happened, per platform, from the records:
+    refused picks in the last day bucketed by the plain cause
+    their own saved reasons name (money.refusal_counts)."""
+    try:
+        from .money import refusal_counts
+        return refusal_counts(db, now)
+    except Exception:
+        return {}
+
+
 def get_home_state(source, now=None, activity_limit=12):
     """See module docstring. Money keys are None before an amount
     is chosen; everything else still reads honestly."""
@@ -540,6 +567,9 @@ def get_home_state(source, now=None, activity_limit=12):
                 m and _setting(db, tables, "vault_pct_chosen") == "1"
                 and float(_setting(db, tables, "dyn_vault_pct")
                           or 0) > 0),
+            "vault_chosen": bool(
+                m and _setting(db, tables, "vault_pct_chosen")
+                == "1"),
             "vault_pct_origin": (
                 "joshua" if _setting(db, tables, "vault_pct_origin")
                 == "joshua" else "default"),
@@ -565,6 +595,12 @@ def get_home_state(source, now=None, activity_limit=12):
             "price_age_seconds": m.get("price_age_seconds") if m else None,
             "closed_waiting_count": m.get("closed_waiting_count",0) if m else 0,
             "lane_finished": m["lane_finished"] if m else {},
+            # Per-platform accounts (v2.4.0) and the refusal
+            # record, as data paths for the screens: each
+            # platform's own balance/set-aside, and why picks
+            # were refused today, per platform, in plain causes.
+            "platforms": _platforms(db, tables, now),
+            "refusals": _refusals(db, tables, now),
             "open_trades": open_trades,
             "recent_activity": _activity(db, tables, now,
                                          activity_limit),

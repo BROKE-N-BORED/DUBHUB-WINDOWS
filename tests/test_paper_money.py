@@ -21,6 +21,22 @@ from test_entries_hold_proof import LIMITS, cand
 NOW = 1_800_000_000.0
 
 
+def pin_platform(farm, platform, amount=1000.0):
+    """v2.4.0 per-platform accounts: give one platform the whole
+    pot as its starting balance (the one-pot premise these
+    sizing tests were written against) and the others zero, so
+    the sizing math under test is unchanged."""
+    from agent_farm.money import PLATFORMS
+    farm.ex("CREATE TABLE IF NOT EXISTS platform_accounts("
+            "platform TEXT PRIMARY KEY, start REAL NOT NULL,"
+            "ts REAL NOT NULL)")
+    for p in PLATFORMS:
+        farm.ex("INSERT INTO platform_accounts(platform,start,ts)"
+                " VALUES(?,?,?) ON CONFLICT(platform) DO UPDATE"
+                " SET start=excluded.start",
+                (p, amount if p == platform else 0.0, NOW))
+
+
 class Case(unittest.TestCase):
     def setUp(self):
         self.tmp = tempfile.TemporaryDirectory()
@@ -32,6 +48,7 @@ class Case(unittest.TestCase):
 
 class Evidence(Case):
     def test_unproven_meaningful_and_proven_larger(self):
+        pin_platform(self.farm, "kalshi")
         small = self.p.evaluate([cand()], NOW)[0]["dollars"]
         # Meaningful, not dust -- and smaller than the old flat
         # half Kelly on purpose: the sizing governor starts an
@@ -75,6 +92,7 @@ class Evidence(Case):
         self.assertEqual(self.p.picks()[0]["state"], "refused")
 
     def test_unproven_coin_campaign_meaningful_dynamic_bounds(self):
+        pin_platform(self.farm, "coins")
         self.farm.spot.save_settings(SPOT)
         self.farm.spot.pick_loss_policy("CUT_LOSSES")
         self.farm.set_setting("dyn_dynamic_bounds", "1")

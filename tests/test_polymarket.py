@@ -304,6 +304,64 @@ class TestPollAndTab(LaneCase):
         self.assertEqual(again["requests"], 0)
         self.assertEqual(len(self.calls), 2)
 
+    def test_budget_cut_tail_still_counts_completed_check(self):
+        # 2026-12-19 (XP overnight): the discovery page and one book
+        # land, then the check's deadline refuses the next book.
+        # The work that was saved is a completed check: last_ok
+        # must advance, with the cut noted -- not a failed cycle.
+        lane = self.make(self.getter([market("1"), market("2")]))
+        out = lane.poll_cycle(now=NOW, deadline_ts=NOW + 9)
+        self.assertTrue(out["ok"])
+        self.assertEqual(out["status"], "ok")
+        self.assertEqual(out["requests"], 2)      # page + one book
+        self.assertEqual(out["books"], 1)
+        self.assertTrue(out["notes"])
+        self.assertEqual(lane.client.state()["last_ok"], NOW)
+
+    def test_book_reset_does_not_fail_completed_check(self):
+        # A connection reset on a position/watch book skips that
+        # book; the saved discovery page still completes the check.
+        def get(url):
+            if "/book?" in url:
+                raise urllib.error.URLError(
+                    ConnectionResetError(104,
+                                         "Connection reset by peer"))
+            return [market("1"), market("2")]
+
+        lane = self.make(get)
+        out = lane.poll_cycle(now=NOW)
+        self.assertTrue(out["ok"])
+        self.assertEqual(out["status"], "ok")
+        self.assertEqual(out["markets"], 2)
+        self.assertEqual(out["books"], 0)
+        self.assertIn("reset", " ".join(out["notes"]).lower())
+        self.assertEqual(lane.client.state()["last_ok"], NOW)
+
+    def test_page_reset_still_fails_check(self):
+        # The discovery page itself is core: if it cannot be
+        # fetched, the check honestly did not happen.
+        def get(url):
+            if "/book?" in url:
+                return book()
+            raise urllib.error.URLError(
+                ConnectionResetError(104, "Connection reset by peer"))
+
+        lane = self.make(get)
+        out = lane.poll_cycle(now=NOW)
+        self.assertFalse(out["ok"])
+        self.assertEqual(out["status"], "error")
+        self.assertIsNone(lane.client.state()["last_ok"])
+
+    def test_page_deadline_refusal_reports_budget_not_http(self):
+        # A page never attempted because the check's time ran out
+        # is a budget outcome, not a fake "answered HTTP nothing".
+        lane = self.make(self.getter([market()]))
+        out = lane.poll_cycle(now=NOW, deadline_ts=NOW + 1)
+        self.assertFalse(out["ok"])
+        self.assertEqual(out["status"], "budget")
+        self.assertEqual(out["requests"], 0)
+        self.assertNotIn("HTTP", out["text"])
+
     def test_search_filter_and_shadow_grading(self):
         page = [market("1"),
                 market("2", question="Will the team win?",

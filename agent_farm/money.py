@@ -1,28 +1,34 @@
-"""One fake-money allowance for every trading lane. Paper only.
+"""Fake-money accounts for DUBHUB. Paper only.
 
-2026-12-16 fix. The build you saw had a $1,000 main book, a
-separate $1,000 coin book, $500 for price gaps and an older $100
-manual book, overlapping so the headline could not be added up.
-There is now ONE allowance (``dyn_allowance``, the amount chosen
-once). Kalshi, coins, Polymarket, coin price gaps and the Kalshi
-Yes+No pair all spend from the same cash; their records stay in
-their own tables, and this module is the only place cash is
-computed, so the same dollar cannot be spent twice across lanes.
+History, honestly: until 2026-12-16 the build had separate
+books per lane that could not be added up; the fix made ONE
+allowance every lane spent from (that record is below, and the
+unified totals it defined are still the totals). On 2026-12-18
+Joshua ordered the money rebuilt to mirror real life: in real
+life money lives PER PLATFORM (a Kalshi balance, a Polymarket
+balance, coin-exchange balances), so paper now does too.
+Kalshi, Polymarket and Coins each have their own paper account
+-- their own starting share, their own cash, their own money in
+trades and their own set-aside -- and the Home totals are the
+rolled-up sum of the platform accounts. The price-gap /
+complete-set record (arb_trades) keeps its own ledger as
+before and is carried as its own bucket in the same breakdown;
+the maker lane's simulation ledger is shown, flagged as
+simulation, and never counted as account money.
 
-The math, always:
+The per-platform math is the unified math, attributed:
 
-    cash    = started + realized - vault - committed cost
-    worth   = cash + waiting (reserved, $0 bought yet)
-              + in_trades (actually bought, executable sell value)
-              + vault
+    cash_p  = start_p + finished_p + partial_p - vault_p
+              - committed_p
+    worth_p = cash_p + waiting_p + in_trades_p + vault_p
 
-``waiting`` and ``in_trades`` are never merged on screen: money
-reserved for a pick that has not bought anything is not "in a
-trade". The reservation still comes out of cash, so the same
-dollar cannot be spent twice while the pick waits. ``working``
-stays as their sum for older callers. Fees count actual trades
-only -- a refused or never-filled check paid no fee, whatever a
-planning field on its row says.
+and the platform rows sum EXACTLY to the unified totals:
+sum(start_p) is the one allowance, and every finished result,
+vault sweep, open position and campaign is attributed to
+exactly one platform (arb rows to the price_gaps bucket). The
+split of the starting allowance across platforms is a recorded
+migration (``migrate_platform_money``): each platform's share
+of lifetime traded dollars, from the records themselves.
 
 The vault is part of worth, clearly: it is money set aside from
 finished wins, never spent again, and never hidden outside the
@@ -39,6 +45,7 @@ import json
 import math
 import sqlite3
 import time
+from pathlib import Path
 
 # Display compatibility only. This old 2% number is NOT a trade
 # floor: venue minimums and positive expected value after exact
@@ -48,6 +55,20 @@ PRICE_STALE_SECONDS = {"kalshi": 180.0, "shadow-kalshi": 180.0,
                        "polymarket": 600.0, "coins": 900.0,
                        "shadow-coins": 900.0, "price_gaps": 180.0}
 MIGRATION_KEY = "unified_money_migration"
+PLATFORM_MIGRATION_KEY = "platform_money_migration"
+# The three platforms with their own paper accounts (v2.4.0,
+# Joshua's order: paper mirrors real life, where money lives
+# per platform). Lane -> platform attribution is the same map
+# architecture.py uses; the price-gap / complete-set record
+# rides as its own bucket, and the maker simulation is shown
+# but never counted as account money.
+PLATFORMS = ("kalshi", "polymarket", "coins")
+PLATFORM_LANES = {"kalshi": ("kalshi", "shadow-kalshi"),
+                  "polymarket": ("polymarket",),
+                  "coins": ("coins", "shadow-coins")}
+LANE_PLATFORM = {lane: p for p, lanes in PLATFORM_LANES.items()
+                 for lane in lanes}
+PLATFORM_BUCKETS = PLATFORMS + ("price_gaps",)
 # Legacy separate-cash settings retired by the migration. The
 # values are kept inside the migration record, never as spendable
 # money again.
@@ -654,26 +675,60 @@ def finished_trade_math(row):
             "pnl": round(pnl, 4)}
 
 
-def vault_status(farm):
+def vault_status(farm, platform=None):
     """The set-aside facts, stated plainly and never credited to
     Joshua falsely: sweeps on/off, the percent, where the percent
     came from, and the dollars locked.  The percent's origin is
     tracked honestly in ``vault_pct_origin``: it reads "joshua"
-    only after a set-percent command from Joshua runs; anything
-    else (including no flag at all, as on installs from before
-    the flag existed) is the assistant's untouched default.
-    Locked history is neither released nor rewritten."""
+    for the percent Joshua set himself -- 75%, set on his Linux
+    PC on 2026-12-18 and carried into every install of this one
+    program (the Windows edition is the same program) at setup
+    and on the upgrade path -- and anything else (including no
+    flag at all, as on installs from before the flag existed)
+    is the assistant's untouched default.  Locked history is
+    neither released nor rewritten.
+
+    With ``platform`` (v2.4.0), the same facts scoped to that
+    platform's own account: its own percent when one was set for
+    it, else the account-wide percent; its own locked dollars
+    from platform_money."""
+    if platform:
+        pct = chosen_vault_pct(farm, platform)
+        locked = 0.0
+        try:
+            pm = platform_money(farm.db)
+            if pm:
+                locked = float(pm["platforms"][platform]["vault"]
+                               or 0.0)
+        except Exception:
+            pass
+        origin = ("joshua" if farm.get_setting(
+            "vault_pct_origin_%s" % platform, "") == "joshua"
+            else "default")
+        return {"chosen": pct > 0, "stored_pct": pct or None,
+                "effective_pct": pct, "locked_dollars":
+                round(locked, 6), "sweeps_on": pct > 0,
+                "pct_origin": origin, "platform": platform,
+                "plain": ("Set-aside sweeps for %s are %s: %.4g%% "
+                          "of each win's profit goes to the %s "
+                          "set-aside ($%.2f locked there)."
+                          % (platform, "on" if pct > 0 else "off",
+                             pct, platform, locked)) if pct > 0 else
+                ("Set-aside sweeps for %s are off. $%.2f already "
+                 "set aside there stays set aside."
+                 % (platform, locked))}
     chosen = farm.get_setting("vault_pct_chosen", "") == "1"
     raw = _num(farm.get_setting("dyn_vault_pct", ""))
-    origin = ("joshua" if farm.get_setting("vault_pct_origin", "")
-              == "joshua" else "default")
+    raw_origin = farm.get_setting("vault_pct_origin", "")
+    origin = raw_origin if raw_origin == "joshua" else "default"
     locked = 0.0
     try:
         m = unified_money(farm.db)
         locked = float((m or {}).get("vault") or 0.0)
     except Exception:
         pass
-    if chosen and raw is not None:
+    off_by_choice = bool(chosen and raw is not None and raw == 0)
+    if chosen and raw is not None and raw > 0:
         if origin == "joshua":
             plain = ("Set-aside sweeps are on: %.4g%% of each "
                      "win's profit. Joshua set that percent "
@@ -684,6 +739,11 @@ def vault_status(farm):
                      "win's profit. That percent was the "
                      "assistant's default, not picked by Joshua; "
                      "it changes whenever he says a number." % raw)
+    elif off_by_choice:
+        plain = ("Set-aside sweeps are off: the set-aside "
+                 "percent is set to 0, so no part of a win goes "
+                 "to the set-aside. $%.2f already set aside "
+                 "stays set aside." % locked)
     else:
         plain = ("Set-aside sweeps are off. $%.2f already set "
                  "aside stays set aside." % locked)
@@ -691,13 +751,102 @@ def vault_status(farm):
             "effective_pct": raw if chosen and raw is not None else 0.0,
             "locked_dollars": round(locked, 6),
             "sweeps_on": bool(chosen and raw),
+            "off_by_choice": off_by_choice,
             "pct_origin": origin, "plain": plain}
 
 
-def chosen_vault_pct(farm):
+def chosen_vault_pct(farm, platform=None):
+    """The set-aside percent in force. With ``platform``, that
+    platform's own percent when one was chosen for it
+    (``dyn_vault_pct_<platform>`` with its own chosen flag);
+    otherwise the account-wide chosen percent -- so a percent
+    Joshua set for the whole account (his 75%) governs every
+    platform until a platform gets its own."""
+    if platform:
+        if farm.get_setting("vault_pct_chosen_%s" % platform,
+                            "") == "1":
+            return _num(farm.get_setting(
+                "dyn_vault_pct_%s" % platform, "")) or 0.0
     if farm.get_setting("vault_pct_chosen", "") != "1":
         return 0.0
     return _num(farm.get_setting("dyn_vault_pct", "")) or 0.0
+
+
+def choose_vault_pct(farm, pct, origin="joshua"):
+    """Record a set-aside percent as a choice that was made.
+
+    Writes the same three keys the coordinator set-aside
+    commands write -- the percent, the chosen flag, and where
+    the percent came from -- so a percent picked during account
+    setup counts exactly like one given later.  0 is a real
+    choice: sweeps off, on the record, never a silent absence.
+    The default origin is "joshua": the percent in force is the
+    one Joshua set (75%).
+    """
+    pct = _num(pct)
+    if pct is None or not 0 <= pct <= 100:
+        return {"ok": False,
+                "reason": "Nothing changed. The set-aside percent "
+                          "must be from 0 to 100."}
+    farm.set_setting("dyn_vault_pct", "%g" % pct)
+    farm.set_setting("vault_pct_chosen", "1")
+    farm.set_setting("vault_pct_origin", origin or "joshua")
+    return {"ok": True, "pct": pct,
+            "reason": vault_status(farm)["plain"]}
+
+
+# The set-aside percent in force, everywhere: the 75% Joshua
+# set on his Linux PC on 2026-12-18. The Windows edition is an
+# identical twin of the Linux edition -- same program, same
+# settings -- so every install runs at 75% unless Joshua (or
+# the person running that install) later gives a new number
+# through the existing controls.
+JOSHUA_VAULT_PCT = 75.0
+
+
+def vault_setup_needed(farm):
+    """True when a fake-money test is running but no set-aside
+    percent has ever been chosen on this install.
+
+    That state is the fresh-install defect: the sweep gate stays
+    shut, wins sweep $0.00, and Home shows no set-aside at all.
+    It is never a question for the user: ensure_vault_pct()
+    closes it automatically with Joshua's 75%.
+
+    Never-chosen means NOTHING is on record -- no percent, no
+    origin. A percent on record with the chosen flag off is a
+    pause (his 'pause set aside' clears the flag and keeps the
+    percent), and the upgrade path must never silently undo
+    his pause by re-applying 75% over it.
+    """
+    if farm.get_setting("vault_pct_chosen", "") == "1":
+        return False
+    if farm.get_setting("dyn_vault_pct", "") not in ("", None) \
+            or farm.get_setting("vault_pct_origin", ""):
+        return False
+    try:
+        return farm.trading.picks.summary()["allowance"] is not None
+    except Exception:
+        return False
+
+
+def ensure_vault_pct(farm):
+    """Apply Joshua's 75% to an install that never chose a
+    percent (the upgrade path for installs started before the
+    percent was part of setup, e.g. Fauve's laptop).
+
+    Writes ONLY the three set-aside keys -- dyn_vault_pct=75,
+    vault_pct_chosen=1, vault_pct_origin=joshua -- exactly the
+    settings on Joshua's Linux PC. Amount, trades and every
+    other record are untouched. Returns True when it applied
+    the percent, False when a percent was already chosen or no
+    account has been started.
+    """
+    if not vault_setup_needed(farm):
+        return False
+    result = choose_vault_pct(farm, JOSHUA_VAULT_PCT,
+                              origin="joshua")
+    return bool(result.get("ok"))
 
 
 def unified_money(db, now=None):
@@ -990,6 +1139,37 @@ def change_fake_amount(farm, amount, now=None):
             "INSERT INTO settings(key,value) VALUES('dyn_allowance',?) "
             "ON CONFLICT(key) DO UPDATE SET value=excluded.value",
             ("%g" % amount,))
+        # Per-platform accounts (v2.4.0): the same delta lands in
+        # the platform starts, split by the allocation analyst's
+        # current share weights (equal until it has evidence), so
+        # the platform starts still sum to the total put in.
+        starts = platform_starts(farm.db)
+        if starts:
+            try:
+                from .allocation import share_weights
+                weights = share_weights(farm)
+            except Exception:
+                weights = {}
+            wsum = sum(float(weights.get(p, 0.0)) for p in PLATFORMS)
+            if not wsum:
+                weights = {p: 1.0 for p in PLATFORMS}
+                wsum = float(len(PLATFORMS))
+            assigned = 0.0
+            ordered = sorted(
+                PLATFORMS,
+                key=lambda p: -float(weights.get(p, 0.0)))
+            for p in ordered[:-1]:
+                part = round(delta * float(weights.get(p, 0.0))
+                             / wsum, 2)
+                starts[p] = round(starts[p] + part, 2)
+                assigned += part
+            last = ordered[-1]
+            starts[last] = round(starts[last]
+                                 + round(delta - assigned, 2), 2)
+            for p in PLATFORMS:
+                farm.db.execute(
+                    "UPDATE platform_accounts SET start=? "
+                    "WHERE platform=?", (starts[p], p))
         farm.db.commit()
     return {"ok": True, "delta": delta, "kind": kind,
             "reason": ("$%.2f fake money %s and written down. Total "
@@ -999,34 +1179,52 @@ def change_fake_amount(farm, amount, now=None):
                                  amount))}
 
 
-def cash_available(db):
-    """Spendable cash in the one allowance, or None if unstarted."""
+def cash_available(db, platform=None):
+    """Spendable cash in the one allowance, or None if
+    unstarted. With ``platform``, that platform account's own
+    free cash (v2.4.0 per-platform accounts)."""
+    if platform:
+        pm = platform_money(db)
+        if pm is None:
+            return None
+        return max(0.0, pm["platforms"][platform]["cash"])
     money = unified_money(db)
     return None if money is None else max(0.0, money["cash"])
 
 
-def start_fake_money(farm, amount, start_watcher=True, now=None):
+def start_fake_money(farm, amount, start_watcher=True, now=None,
+                     vault_pct=None):
     """The one first-run click, backend only.
 
-    The amount is the only choice. Nothing is saved or preselected
-    before it; every number below is a code-set dynamic default
-    (percentage limits that follow the amount, planned sells on,
-    fees from each place's own schedule), not a form. Kalshi,
-    coins, Polymarket, price gaps, records and the background
-    watcher all turn on from this one allowance -- no separate
-    coin or price-gap cash is created. An already-started test is
-    never overwritten.
+    The only choice is the amount. The set-aside percent is not
+    asked: it is set automatically at setup to Joshua's 75% --
+    the percent he set on his Linux PC on 2026-12-18, recorded
+    with ``vault_pct_origin`` "joshua", exactly as on that PC --
+    so sweeps are never silently absent on a started account.
+    (A caller may still pass an explicit percent, which is then
+    recorded the same way.) Every other number below is a
+    code-set dynamic default (percentage limits that follow the
+    amount, planned sells on, fees from each place's own
+    schedule), not a form. Kalshi, coins, Polymarket, price gaps,
+    records and the background watcher all turn on from this one
+    allowance -- no separate coin or price-gap cash is created.
+    An already-started test is never overwritten.
     """
     now = time.time() if now is None else now
     amount = _num(amount)
     if not amount or not 0 < amount <= 1000000:
         return {"ok": False, "reason": "Nothing started. The fake "
                 "amount must be above 0."}
+    if vault_pct is None:
+        vault_pct = JOSHUA_VAULT_PCT
+    vault_pct = _num(vault_pct)
+    if vault_pct is None or not 0 <= vault_pct <= 100:
+        return {"ok": False, "reason": "Nothing started. The "
+                "set-aside percent must be from 0 to 100."}
     picks = farm.trading.picks
     if picks.summary()["allowance"] is not None:
         return {"ok": False, "reason": "A fake-money test is "
                 "already running; its money was not overwritten."}
-    farm.set_setting("dyn_dynamic_bounds", "1")
     picks.save_settings({"allowance": "%g" % amount})
     picks.set_enabled(True)
     spot = farm.spot
@@ -1055,6 +1253,15 @@ def start_fake_money(farm, amount, start_watcher=True, now=None):
              "Fake-money test started."))
         farm.db.commit()
         record = migrate_unified_money(farm.db, now=now)
+        # Per-platform accounts from the first click (v2.4.0):
+        # no traded record exists yet, so the split is equal --
+        # the allocation analyst's share weights take over from
+        # evidence as it accumulates.
+        platform_record = migrate_platform_money(farm.db, now=now)
+    # The set-aside percent is part of starting the account:
+    # Joshua's 75%, recorded with origin "joshua" exactly as on
+    # his Linux PC, unless a caller passed an explicit percent.
+    choose_vault_pct(farm, vault_pct, origin="joshua")
     watcher = None
     if start_watcher:
         try:
@@ -1062,12 +1269,326 @@ def start_fake_money(farm, amount, start_watcher=True, now=None):
             watcher = watcher_mod.set_watcher(farm, True)
         except Exception as e:
             watcher = {"ok": False, "text": str(e)}
+    reason = ("Started with $%.2f fake money. Kalshi, coins, "
+              "Polymarket and price gaps all work from that "
+              "one amount; planned sells are automatic."
+              % amount)
+    reason += (" Set-aside is set up: %g%% of each win's "
+               "profit goes to the set-aside, where losses "
+               "can't touch it." % vault_pct if vault_pct > 0
+               else " The set-aside percent is set to 0, so "
+               "sweeps are off.")
     return {"ok": True, "amount": amount, "watcher": watcher,
-            "migration": record,
-            "reason": ("Started with $%.2f fake money. Kalshi, coins, "
-                       "Polymarket and price gaps all work from that "
-                       "one amount; planned sells are automatic."
-                       % amount)}
+            "migration": record, "platform_migration":
+            platform_record, "vault_pct": vault_pct,
+            "reason": reason}
+
+
+def platform_of_lane(lane):
+    """The platform account a lane's money belongs to."""
+    if lane in LANE_PLATFORM:
+        return LANE_PLATFORM[lane]
+    if lane in ("price_gaps", "gaps", "arb", "pairs"):
+        return "price_gaps"
+    return None
+
+
+def _ensure_platform_accounts(db):
+    db.execute(
+        "CREATE TABLE IF NOT EXISTS platform_accounts("
+        "platform TEXT PRIMARY KEY, start REAL, ts REAL)")
+
+
+def platform_starts(db):
+    """{platform: starting dollars} from the migration/start
+    record, or None when no platform accounts exist yet."""
+    tables = _tables(db)
+    if "platform_accounts" not in tables:
+        return None
+    rows = _rows(db, tables, "platform_accounts",
+                 "SELECT platform, start FROM platform_accounts")
+    if not rows:
+        return None
+    return {r["platform"]: float(r["start"] or 0) for r in rows}
+
+
+def _lifetime_traded_dollars(db, tables):
+    """Each platform's lifetime traded dollars, from the
+    records: every dynamic pick that ever carried money (filled
+    cost when a fill is saved, else its committed dollars),
+    attributed by lane. Coin campaigns are counted through
+    their pick rows, never twice."""
+    volumes = {p: 0.0 for p in PLATFORMS}
+    for r in _rows(db, tables, "dynamic_picks",
+                   "SELECT lane, filled, avg_price, fee, dollars "
+                   "FROM dynamic_picks WHERE state NOT IN "
+                   "('refused','no_fill')"):
+        p = LANE_PLATFORM.get(r.get("lane"))
+        if p is None:
+            continue
+        filled = float(r.get("filled") or 0)
+        if filled and r.get("avg_price") is not None:
+            volumes[p] += filled * float(r["avg_price"]) \
+                + float(r.get("fee") or 0)
+        else:
+            volumes[p] += float(r.get("dollars") or 0)
+    return volumes
+
+
+def migrate_platform_money(db, now=None, weights=None):
+    """Split the one allowance into per-platform starting
+    balances, once, preserving every record.
+
+    The split follows the records: each platform's share of
+    lifetime traded dollars. A platform with no traded record
+    cannot be attributed a share that way, so when any platform
+    has zero lifetime volume, 10% of the allowance is first
+    split equally among the zero-volume platforms and the rest
+    follows volume; with no volume anywhere, the split is equal
+    thirds (or the caller's weights, for a fresh start). Only
+    the new platform_accounts rows and the migration record are
+    written -- no trade, campaign or money row is touched, and
+    the function proves before it writes that the platform
+    accounts it is about to record sum back to the unified
+    totals to the cent; if they do not, it writes nothing and
+    returns {"ok": False, ...}.
+    """
+    now = time.time() if now is None else now
+    tables = _tables(db)
+    if "settings" not in tables:
+        return None
+    done = _setting(db, tables, PLATFORM_MIGRATION_KEY)
+    if done:
+        return _json(done, {}) or None
+    allowance = _num(_setting(db, tables, "dyn_allowance"))
+    if not allowance or allowance <= 0:
+        return None
+    before = unified_money(db, now)
+    if before is None:
+        return None
+    volumes = _lifetime_traded_dollars(db, tables)
+    total_volume = sum(volumes.values())
+    if weights:
+        wsum = sum(float(weights.get(p, 0.0)) for p in PLATFORMS)
+        shares = {p: (float(weights.get(p, 0.0)) / wsum if wsum
+                      else 1.0 / len(PLATFORMS)) for p in PLATFORMS}
+        basis = "caller weights"
+    elif total_volume > 0:
+        zero = [p for p in PLATFORMS if volumes[p] <= 0]
+        if zero:
+            reserve = 0.10
+            shares = {}
+            for p in PLATFORMS:
+                shares[p] = (reserve / len(zero) if p in zero else
+                             (1.0 - reserve)
+                             * volumes[p] / total_volume)
+            basis = ("lifetime traded dollars; platforms with no "
+                     "traded record split a 10% reserve equally")
+        else:
+            shares = {p: volumes[p] / total_volume
+                      for p in PLATFORMS}
+            basis = "lifetime traded dollars"
+    else:
+        shares = {p: 1.0 / len(PLATFORMS) for p in PLATFORMS}
+        basis = "equal split (no traded record yet)"
+    starts = {}
+    assigned = 0.0
+    ordered = sorted(PLATFORMS, key=lambda p: -shares[p])
+    for p in ordered[:-1]:
+        starts[p] = round(allowance * shares[p], 2)
+        assigned += starts[p]
+    starts[ordered[-1]] = round(allowance - assigned, 2)
+    # Proof before writing: with these starts, the platform
+    # accounts must reproduce the unified totals to the cent.
+    _ensure_platform_accounts(db)
+    for p in PLATFORMS:
+        db.execute("INSERT INTO platform_accounts(platform,"
+                   "start,ts) VALUES(?,?,?) ON CONFLICT(platform) "
+                   "DO UPDATE SET start=excluded.start,"
+                   "ts=excluded.ts", (p, starts[p], now))
+    after_full = platform_money(db, now)
+    after = (after_full or {}).get("totals")
+    ok = bool(after) and abs(after["worth"] - before["worth"]) \
+        <= 0.005 and abs(after["cash"] - before["cash"]) <= 0.005 \
+        and abs(after["vault"] - before["vault"]) <= 0.005
+    record = {"ok": ok, "ts": now, "allowance": allowance,
+              "basis": basis,
+              "volumes": {p: round(volumes[p], 2)
+                          for p in PLATFORMS},
+              "shares": {p: round(shares[p], 6) for p in PLATFORMS},
+              "starts": starts,
+              "worth_before": before["worth"],
+              "worth_after": after["worth"] if after else None,
+              "cash_before": before["cash"],
+              "cash_after": after["cash"] if after else None,
+              "vault_before": before["vault"],
+              "vault_after": after["vault"] if after else None,
+              "finished_count": before["finished_count"],
+              "plain": ("The one allowance of $%.2f now stands as "
+                        "per-platform starting balances (%s), "
+                        "split by %s. Every trade, campaign and "
+                        "record row was kept exactly as saved; "
+                        "worth before $%.2f, worth after $%.2f."
+                        % (allowance,
+                           ", ".join("%s $%.2f" % (p, starts[p])
+                                     for p in PLATFORMS),
+                           basis, before["worth"],
+                           after["worth"] if after else -1))}
+    if not ok:
+        db.rollback()
+        return {"ok": False,
+                "reason": "Platform split did not reconcile "
+                          "(worth before $%.2f, after %s); nothing "
+                          "was written." % (
+                              before["worth"],
+                              ("$%.2f" % after["worth"]) if after
+                              else "unreadable"),
+                "worth_before": before["worth"],
+                "worth_after": after["worth"] if after else None}
+    db.execute("INSERT INTO settings(key,value) VALUES(?,?) "
+               "ON CONFLICT(key) DO UPDATE SET "
+               "value=excluded.value",
+               (PLATFORM_MIGRATION_KEY,
+                json.dumps(record, sort_keys=True)))
+    db.commit()
+    return record
+
+
+def platform_money(db, now=None):
+    """Per-platform paper accounts, or None when unstarted.
+
+    Every figure is the unified money (unified_money) attributed
+    to exactly one platform, so the platform rows sum to the
+    unified totals to the cent; ``totals`` in the result IS the
+    unified dict. Before the platform migration has run,
+    ``migrated`` is False and every dollar stands under
+    ``unattributed`` -- the totals still reconcile.
+    """
+    now = time.time() if now is None else now
+    uni = unified_money(db, now)
+    if uni is None:
+        return None
+    tables = _tables(db)
+    starts = platform_starts(db) or {}
+    migrated = bool(starts)
+    out = {p: {"platform": p, "start": round(starts.get(p, 0.0), 4),
+               "finished": 0.0, "partial": 0.0, "vault": 0.0,
+               "committed": 0.0, "waiting": 0.0, "in_trades": 0.0,
+               "finished_count": 0, "open_count": 0}
+           for p in PLATFORM_BUCKETS}
+    # Finished results, partial results and vault, per platform,
+    # from the same rows unified_money totals.
+    for r in _rows(db, tables, "dynamic_picks",
+                   "SELECT lane, COALESCE(SUM(pnl),0) pnl, "
+                   "COALESCE(SUM(vault),0) vault, COUNT(*) n "
+                   "FROM dynamic_picks WHERE state='settled' "
+                   "GROUP BY lane"):
+        p = LANE_PLATFORM.get(r["lane"])
+        if p:
+            out[p]["finished"] += float(r["pnl"] or 0)
+            out[p]["vault"] += float(r["vault"] or 0)
+            out[p]["finished_count"] += int(r["n"] or 0)
+    for r in _rows(db, tables, "dynamic_picks",
+                   "SELECT lane, COALESCE(SUM(pnl),0) pnl "
+                   "FROM dynamic_picks WHERE state='open' "
+                   "AND filled IS NOT NULL AND filled>0 "
+                   "GROUP BY lane"):
+        p = LANE_PLATFORM.get(r["lane"])
+        if p:
+            out[p]["partial"] += float(r["pnl"] or 0)
+    campaigns = {c["id"]: c for c in _rows(
+        db, tables, "spot_campaigns", "SELECT * FROM spot_campaigns")}
+    mirrored = {r["external_id"] for r in _rows(
+        db, tables, "dynamic_picks",
+        "SELECT DISTINCT external_id FROM dynamic_picks "
+        "WHERE lane='coins' AND external_id IS NOT NULL")}
+    for c in campaigns.values():
+        if c["id"] in mirrored or c.get("state") != "CLOSED":
+            continue
+        out["coins"]["finished"] += (float(c.get("cash") or 0)
+                                     + float(c.get("vault") or 0)
+                                     - float(c.get("start_money")
+                                             or 0))
+        out["coins"]["vault"] += float(c.get("vault") or 0)
+        out["coins"]["finished_count"] += 1
+    for t in _rows(db, tables, "arb_trades", "SELECT * FROM arb_trades"):
+        if t.get("state") != "OPEN":
+            out["price_gaps"]["finished"] += float(t.get("net") or 0)
+            out["price_gaps"]["finished_count"] += 1
+        out["price_gaps"]["vault"] += float(t.get("vault_sweep")
+                                             or 0)
+    # Open money per platform, from unified_money's own valued
+    # positions, so a platform's in-trades can never disagree
+    # with the Home total.
+    for pos in uni.get("positions") or []:
+        if pos.get("kind") == "campaign":
+            p = "coins"
+        elif pos.get("kind") == "arb":
+            p = "price_gaps"
+        else:
+            p = LANE_PLATFORM.get((pos.get("row") or {}).get("lane"))
+        if p is None:
+            continue
+        out[p]["committed"] += float(pos.get("cost") or 0)
+        out[p]["waiting"] += float(pos.get("waiting") or 0)
+        out[p]["in_trades"] += float(pos.get("in_value") or 0)
+        if float(pos.get("bought") or 0) > 0:
+            out[p]["open_count"] += 1
+    for p, d in out.items():
+        d["cash"] = round(d["start"] + d["finished"] + d["partial"]
+                          - d["vault"] - d["committed"], 4)
+        d["worth"] = round(d["cash"] + d["waiting"]
+                           + d["in_trades"] + d["vault"], 4)
+        for k in ("finished", "partial", "vault", "committed",
+                  "waiting", "in_trades"):
+            d[k] = round(d[k], 4)
+    totals = {k: round(sum(out[p][k] for p in PLATFORM_BUCKETS), 4)
+              for k in ("start", "finished", "vault", "committed",
+                        "waiting", "in_trades", "cash", "worth")}
+    return {"platforms": out, "totals": totals,
+            "migrated": migrated,
+            "unified": {k: uni.get(k) for k in (
+                "started", "cash", "worth", "vault", "in_trades",
+                "waiting", "finished_result", "finished_count")},
+            "ts": now}
+
+
+def refusal_counts(db, now=None, window=86400.0):
+    """Per-platform refusal counts by plain cause, from the
+    records: the data path behind the Home/Work "why nothing
+    happened" line. Causes are read off each refused pick's own
+    saved reason, bucketed by the words the gates themselves
+    wrote -- never re-judged here."""
+    now = time.time() if now is None else now
+    tables = _tables(db)
+    out = {}
+    causes = (("learned bound", ("learned", "allocation bound",
+                                 "per-trade bound")),
+              ("fee minimum", ("minimum viable", "fees stop",
+                               "fee minimum", "under a cent")),
+              ("governor protection", ("governor", "cooldown",
+                                       "locked out", "taper",
+                                       "paused")),
+              ("book/depth", ("book", "depth", "liquidity",
+                              "nobody was buying")),
+              ("edge bar", ("edge", "bar", "deal")),
+              ("no cash", ("cash", "room", "budget")))
+    for r in _rows(db, tables, "dynamic_picks",
+                   "SELECT lane, reason, terminal_reason FROM "
+                   "dynamic_picks WHERE state='refused' "
+                   "AND created>=?", (now - window,)):
+        p = LANE_PLATFORM.get(r.get("lane")) or "other"
+        text = ("%s %s" % (r.get("terminal_reason") or "",
+                           r.get("reason") or "")).lower()
+        cause = "other checks"
+        for name, words in causes:
+            if any(w in text for w in words):
+                cause = name
+                break
+        slot = out.setdefault(p, {"total": 0, "by_cause": {}})
+        slot["total"] += 1
+        slot["by_cause"][cause] = slot["by_cause"].get(cause, 0) + 1
+    return out
 
 
 def connect(source):
@@ -1077,5 +1598,7 @@ def connect(source):
     db = getattr(source, "db", None)
     if isinstance(db, sqlite3.Connection):
         return db, False
-    conn = sqlite3.connect("file:%s?mode=ro" % source, uri=True)
+    conn = sqlite3.connect(
+        Path(str(source)).expanduser().resolve().as_uri()
+        + "?mode=ro", uri=True)
     return conn, True

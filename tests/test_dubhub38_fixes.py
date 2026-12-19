@@ -104,6 +104,11 @@ class HomeMoneyBarWiringTests(VaultFarmBase):
         self.assertNotIn("assistant's default", words)
 
     def test_origin_default_keeps_default_wording(self):
+        # Corrected setup (2026-12-19) records origin "joshua"
+        # at start, so the only percent still worded as the
+        # assistant's default is one with NO origin on record --
+        # an install from before the origin flag existed.
+        self.farm.set_setting("vault_pct_origin", "")
         words = self.bar().locked_words()
         self.assertIn("assistant's default", words)
         self.assertNotIn("Joshua set that", words)
@@ -121,7 +126,11 @@ class CoordinatorVaultAnswerTests(VaultFarmBase):
         text = self.answer()
         self.assertIn("Set-aside sweeps are on", text)
         self.assertIn("25", text)
-        self.assertIn("assistant's default", text)
+        # Setup recorded the percent with origin "joshua"
+        # (2026-12-19 correction), so the answer credits him,
+        # never the assistant's default.
+        self.assertIn("Joshua set that percent himself", text)
+        self.assertNotIn("assistant's default", text)
         self.assertIn("$48.70", text)
         self.assertIn("set aside 10%", text)
         self.assertNotIn("I can answer from the real record", text)
@@ -153,6 +162,14 @@ class VaultOriginAndDedupeTests(VaultFarmBase):
         self.assertEqual(answer.count("Set-aside sweeps are"), 1)
 
     def test_origin_flag_flips_the_plain_wording(self):
+        # Setup already recorded origin "joshua" (2026-12-19
+        # correction: the percent is chosen at setup, origin
+        # recorded). Clearing the flag back to the pre-flag
+        # state is the only "default" left, and setting it
+        # again flips the wording back.
+        self.assertEqual(vault_status(self.farm)["pct_origin"],
+                         "joshua")
+        self.farm.set_setting("vault_pct_origin", "")
         self.assertEqual(vault_status(self.farm)["pct_origin"],
                          "default")
         self.farm.set_setting("vault_pct_origin", "joshua")

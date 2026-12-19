@@ -7,8 +7,8 @@ app that imports a venue client, and every real order passes through
    their Emergency-Stop semantics: they manage an existing position
    and are never blocked by the paper stop; the real halt DOES stop
    them, because stop-all-real also cancels open orders);
-3. the lane is enabled and its first-order typed confirmation is
-   done (``realmode.check_order_allowed``);
+3. the lane is enabled -- the app's top Paper/Real switch is on
+   (``realmode.check_order_allowed``);
 4. keys for that venue exist in the DPAPI vault;
 5. the venue key passes its permission check where the venue exposes
    one (Binance.US withdrawals, Coinbase transfers) -- a key that
@@ -206,7 +206,7 @@ def place_real_order(data_dir, intent, transport=None,
     """Place ONE real order through every gate. ``intent`` keys:
     lane, venue, symbol, side/action, qty, price, dollars, pick_ref,
     plan. Returns the real-ledger order row. Raises RealModeError /
-    NeedsConfirmation / VenueError with secret-free text."""
+    VenueError with secret-free text."""
     if not platform_layer.IS_WINDOWS:
         raise realmode.RealModeError(
             "Real orders exist only in the Windows build.")
@@ -220,9 +220,7 @@ def place_real_order(data_dir, intent, transport=None,
     if kind != "exit":
         realmode.check_order_allowed(data_dir, lane)
     else:
-        # Planned exit: the lane must be on (its position is real),
-        # but a first-order confirmation is not re-demanded for
-        # managing a position the person already approved opening.
+        # Planned exit: the lane must be on (its position is real).
         if not state["lanes"].get(lane, {}).get("enabled"):
             raise realmode.RealModeError(
                 "Real money is not on for %s." % lane)

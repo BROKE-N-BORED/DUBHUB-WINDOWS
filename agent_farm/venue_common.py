@@ -17,6 +17,8 @@ import json
 import urllib.error
 import urllib.request
 
+from . import https_ctx
+
 
 class VenueError(RuntimeError):
     def __init__(self, venue, status, detail):
@@ -36,7 +38,7 @@ def default_transport(method, url, headers, body, timeout=20):
     req = urllib.request.Request(url, data=body, method=method,
                                  headers=dict(headers or {}))
     try:
-        with urllib.request.urlopen(req, timeout=timeout) as resp:
+        with https_ctx.urlopen(req, timeout=timeout) as resp:
             raw = resp.read()
             return resp.status, _parse(raw)
     except urllib.error.HTTPError as e:
