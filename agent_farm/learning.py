@@ -1005,6 +1005,24 @@ def recorded_sources(farm, now):
     for name, sql in _SOURCE_SQL:
         rows = _rows(farm, sql, (now,))
         out[name] = int(rows[0]["c"]) if rows else 0
+    # Snapshot/scan/book families past the records crew's live
+    # window sit in verified archives; their counts ride along in
+    # records_rollup_counts, so the totals below are the same
+    # before and after the rows move.
+    try:
+        from .records import archived_rows_before
+        # Kalshi snapshots are not in this list: learning's own
+        # market baseline reads every live one, so the records
+        # crew keeps that table live (see records.py).
+        for name, table in (("longer markets", "scout_snapshots"),
+                            ("Polymarket prices", "polymarket_snapshots"),
+                            ("coin books", "spot_orderbooks"),
+                            ("coin scans", "spot_scans"),
+                            ("price-gap scans", "arb_scans")):
+            out[name] = out.get(name, 0) + archived_rows_before(
+                farm, table, now)
+    except Exception:
+        pass
     farm._recorded_sources_cache = (key, dict(out))
     return out
 
@@ -1626,6 +1644,53 @@ def _apply_steering(farm, out, lane_key, side_key, price, before):
     return out
 
 
+def _apply_packet_negative(farm, out, lane_key, price):
+    """The packet worker's negative-evidence pass (packet_
+    learning.py), applied after the lane fit and before
+    steering: where the packet cell this price falls in
+    measured prices overstating what actually happened, the
+    chance is corrected down by the cell's own measured bias;
+    where a counter proven on held-out packet record stands
+    the cell down, the chance is pulled to the price (the same
+    mechanical effect as steering's pulled verdict: the gap is
+    no edge).  Positive cells change nothing here -- the
+    positive path is packets.packet_correction, untouched.
+    The cell is looked up by the side's price, the same
+    convention accuracy.band_verdict already uses for packet
+    cells.  Every influence is recorded on the pick's own band
+    record (out["packet_negative"] / out["packet_counter"])
+    with the cell, the measured values and the packet
+    version."""
+    if price is None or out.get("prob") is None:
+        return out
+    try:
+        from . import packet_learning
+        corr = packet_learning.negative_correction(
+            farm, lane_key, out["prob"], price)
+        counter = packet_learning.active_counter(
+            farm, lane_key, price)
+    except Exception:
+        return out
+    if not corr and not counter:
+        return out
+    out = dict(out)
+    if corr:
+        out["pre_packet_negative_prob"] = out.get("prob")
+        out["prob"] = corr["prob"]
+        out["packet_negative"] = corr
+        out["plain"] = (out.get("plain") or "") + " " \
+            + corr["plain"]
+    if counter:
+        out["packet_counter"] = counter
+        if counter.get("kind") == "stand_down":
+            out["pre_stand_down_prob"] = out.get("prob")
+            out["prob"] = round(max(0.01, min(0.99,
+                                              float(price))), 6)
+            out["plain"] = (out.get("plain") or "") \
+                + " Packet counter: " + counter["plain"]
+    return out
+
+
 def band_calibration(farm, lane, raw_prob, price=None, side=None,
                      seconds_left=None, before=None):
     """The correction a pick actually uses: the lane's own graded
@@ -1634,7 +1699,14 @@ def band_calibration(farm, lane, raw_prob, price=None, side=None,
     right to steer -- its held-out score beat both the raw number
     and the market price.  A packet fit that did not improve
     out-of-sample accuracy changes nothing here; its verdict
-    stays on file in the accuracy report.  Packet fits are fitted
+    stays on file in the accuracy report.  The packet CELLS are
+    a separate, signed record: after the fit, the packet
+    worker's negative-evidence pass (_apply_packet_negative)
+    corrects the chance down by a cell's measured negative
+    bias and applies any counter proven on held-out record --
+    negative packet evidence is learned from, never gated
+    away; positive cells keep exactly the behavior above.
+    Packet fits are fitted
     in Yes orientation, so a No-side chance is flipped in, fitted,
     and flipped back; the market anchor is the side's own price
     turned the same way."""
@@ -1659,6 +1731,7 @@ def band_calibration(farm, lane, raw_prob, price=None, side=None,
     except Exception:
         corr = None
     if not corr:
+        out = _apply_packet_negative(farm, out, lane_key, price)
         return _apply_steering(farm, out, lane_key, side_key,
                                price, before)
     prob = corr["prob"] if side_key == "yes" else 1.0 - corr["prob"]
@@ -1667,6 +1740,7 @@ def band_calibration(farm, lane, raw_prob, price=None, side=None,
     out["prob"] = round(max(0.01, min(0.99, prob)), 6)
     out["packet"] = corr
     out["plain"] = (out.get("plain") or "") + " " + corr["plain"]
+    out = _apply_packet_negative(farm, out, lane_key, price)
     return _apply_steering(farm, out, lane_key, side_key,
                            price, before)
 
@@ -2154,8 +2228,12 @@ def run_librarian(farm, now=None, force=False):
     stale ones, and write a compaction summary (counts of the raw
     record -- evidence itself is never deleted).  The pass is
     logged as a hive job with its crew, like every other job.
-    Throttled to one pass per 10 minutes: it is bookkeeping, and
-    a burst of finished trades must not make finishing slow."""
+    Its trigger is the history crew's pass, which is itself
+    event-driven (events.py); the 10-minute throttle below is
+    the backstop for passes the crew runs on its own cadence,
+    and an evidence-triggered pass forces past it -- a burst of
+    finished trades is exactly when the library has new work,
+    and finishing never runs this pass itself."""
     now = time.time() if now is None else now
     if not force and _exists(farm, "brain_library_log"):
         last = _rows(farm, "SELECT MAX(ts) mx FROM brain_library_log")

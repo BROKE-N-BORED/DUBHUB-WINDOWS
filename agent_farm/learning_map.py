@@ -159,6 +159,159 @@ def _pick_numbers(row):
     return n, own, sizing
 
 
+def _standing_text(label, t):
+    """The beating-its-own-past verdict in plain words, from
+    accuracy.tracking's early-vs-recent record."""
+    if not t:
+        return ("Not enough graded picks yet to say whether %s "
+                "is beating its own past." % label)
+    if t.get("early") is None or t.get("recent") is None:
+        return ("Not enough graded picks yet to say whether %s "
+                "is beating its own past (%s graded so far)."
+                % (label, format(int(t.get("n") or 0), ",")))
+    trend = t.get("trend")
+    if "avg_ret" in (t.get("early") or {}):
+        # Coins: closed campaigns, return on their start money.
+        e = t["early"].get("avg_ret")
+        r = t["recent"].get("avg_ret")
+        head = {"better": "Getting better than its own past.",
+                "worse": "Doing worse than its own past.",
+                "same": "About the same as its own past."}.get(
+                    trend, "Not enough graded picks yet.")
+        return ("%s Recent closed campaigns made %s on their "
+                "start money on average; the early ones made %s."
+                % (head,
+                   "—" if r is None else "%+.1f%%" % (100 * r),
+                   "—" if e is None else "%+.1f%%" % (100 * e)))
+    e = (t["early"].get("model") or {})
+    r = (t["recent"].get("model") or {})
+
+    def said_won(seg):
+        if seg.get("said") is None:
+            return "—"
+        return "said %.0f%%, won %.0f%%" % (
+            100 * seg["said"], 100 * (seg.get("won_rate") or 0))
+
+    head = {"better": "Calling it better than its own past.",
+            "worse": "Calling it worse than its own past.",
+            "same": "Calling it about the same as its own "
+                    "past."}.get(
+                        trend,
+                        "Not enough graded picks yet to say.")
+    return ("%s Recent picks: %s. Early picks: %s."
+            % (head, said_won(r), said_won(e)))
+
+
+def build_overview(farm, now=None):
+    """The Learning screen's opening view, in plain words: one
+    entry per platform with the three things a person needs --
+    whether its picks are getting better than its own previous
+    ones, what changed lately (the analysts' own recorded
+    changes), and the values its workers are using now.  No
+    scores, no internals: those live in the Details view.  Every
+    line is read off the same records the map is built from."""
+    now = time.time() if now is None else now
+    db = farm.db
+    tables = _tables(db)
+    out = {"platforms": {}, "ts": now}
+    alloc_adj = _rows(db, tables, "SELECT * FROM "
+                      "allocation_adjustments ORDER BY id DESC") \
+        if "allocation_adjustments" in tables else []
+    learn_adj = _rows(db, tables, "SELECT * FROM "
+                      "learning_adjustments ORDER BY id DESC") \
+        if "learning_adjustments" in tables else []
+    for platform in PLATFORMS:
+        label = _LABELS[platform]
+        entry = {"label": label, "standing": "",
+                 "changed": [], "values": []}
+        # -- getting better than its own past? ------------------
+        # Plain words only: what it said vs what won, early
+        # record against recent.  The score behind the verdict
+        # (the miss measure) is Details-view material and never
+        # appears on this screen.
+        try:
+            from .accuracy import tracking
+            t = tracking(farm, platform, now) or {}
+        except Exception:
+            t = {}
+        entry["standing"] = _standing_text(label, t)
+        # -- what changed lately --------------------------------
+        changes = []
+        for r in alloc_adj:
+            if r.get("platform") == platform:
+                # Plain words first: the analyst's own recorded
+                # reason IS the explanation; the parameter name
+                # and its numbers are Details-view material.
+                reason = (r.get("reason") or "").strip()
+                if reason:
+                    text = reason
+                else:
+                    text = ("Allocation change: %s moved %s -> %s"
+                            % (r.get("param"), r.get("before_value"),
+                               r.get("after_value")))
+                if len(text) > 170:
+                    text = text[:167].rstrip() + "…"
+                changes.append((float(r.get("ts") or 0), text))
+        for r in learn_adj:
+            if _variant_platform(farm, r.get("variant_id"),
+                                 r.get("band_key")) == platform:
+                text = ("Learning correction (%s, %s) — %s"
+                        % (r.get("kind") or "change",
+                           r.get("band_key") or "",
+                           (r.get("reason") or "")
+                           .split(". ")[0]))
+                if len(text) > 170:
+                    text = text[:167].rstrip() + "…"
+                changes.append((float(r.get("created") or 0), text))
+        changes.sort(key=lambda x: -x[0])
+        entry["changed"] = [text for _ts, text in changes[:3]]
+        if not entry["changed"]:
+            entry["changed"] = [
+                "No recorded change yet — the analysts have not "
+                "moved anything for %s." % label]
+        # -- the values its workers are using now ---------------
+        values = []
+        try:
+            from . import allocation
+            params = allocation.params_for(farm, platform, now)
+            values.append(
+                "Sizes: Kelly %.2f · at most %.0f%% of %s's own "
+                "money on one pick · %.0f%% across one event"
+                % (params["kelly_fraction"],
+                   100 * params["max_risk_fraction"], label,
+                   100 * params["group_fraction"]))
+        except Exception:
+            pass
+        try:
+            from .money import chosen_vault_pct
+            pct = chosen_vault_pct(farm, platform)
+            if pct:
+                values.append(
+                    "Set-aside: %.4g%% of every win moves to "
+                    "%s's set-aside on its own." % (pct, label))
+        except Exception:
+            pass
+        counters = 0
+        if "packet_counters" in tables:
+            counters = _count(
+                db, tables, "packet_counters",
+                "WHERE lane=? AND status='proven'", (platform,))
+        if counters:
+            values.append(
+                "Packet counters in force: %d proven on the "
+                "record." % counters)
+        graded = _count(db, tables, "dynamic_picks",
+                        "WHERE lane IN (%s) AND state IN "
+                        "('settled','closed')"
+                        % ",".join("?" * len(_LANES[platform])),
+                        _LANES[platform])
+        values.append("%s graded picks on its own record."
+                      % format(graded, ","))
+        entry["values"] = values
+        out["platforms"][platform] = entry
+    return out
+
+
 def build_map(farm, now=None):
     """The learning graph from the records.  Returns
     {"platforms": {platform: {"nodes": [...], "edges":

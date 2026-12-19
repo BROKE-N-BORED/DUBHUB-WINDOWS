@@ -1818,6 +1818,34 @@ class PickChain:
         extra = min(0.0025 if coin else MAX_EXTRA_EDGE,
                     max(extra, wide["extra_edge"]))
         notes.extend(wide["notes"])
+        # The packet worker's proven counter for this pick's
+        # cell (packet_learning.py): a counter proven on the
+        # packets' held-out record demands its measured
+        # shortfall as extra edge on this candidate and shrinks
+        # its size factor to the share of the price the record
+        # justifies.  Negative packet evidence only -- an
+        # unproven counter, a positive cell, or no packet cell
+        # changes nothing here.
+        packet_counter = None
+        packet_extra = 0.0
+        try:
+            from . import packet_learning
+            packet_counter = packet_learning.active_counter(
+                self.farm, c.get("lane") or "kalshi",
+                c.get("price"))
+        except Exception:
+            packet_counter = None
+        if packet_counter:
+            if packet_counter.get("kind") == "extra_demand":
+                packet_extra = float(
+                    packet_counter.get("extra_demand") or 0.0)
+            if packet_counter.get("size_factor") is not None \
+                    and float(packet_counter["size_factor"]) < 1:
+                factor = round(
+                    factor * float(packet_counter["size_factor"]),
+                    4)
+            notes.append("packet counter: "
+                         + (packet_counter.get("plain") or ""))
         learned_plan = {}
         if coin and factor < 1.0:
             if c.get("campaign_drawdown_pct") is not None:
@@ -1831,6 +1859,8 @@ class PickChain:
                 "all_data_extra_edge": wide["extra_edge"],
                 "all_data_size_factor": wide["factor"],
                 "learning_extra_edge": round(extra, 6),
+                "packet_counter": packet_counter,
+                "packet_counter_extra_edge": round(packet_extra, 6),
                 "learning_timing_factor": round(
                     min(1.6, timing_factor), 4),
                 "learning_taken": len(taken),
@@ -2279,6 +2309,18 @@ class PickChain:
                 # all, or the pick simply does not fill.
                 c["fill_min_edge"] = c["fill_min_edge"] \
                     + c["learning_extra_edge"]
+            if c.get("packet_counter_extra_edge"):
+                # The packet counter's proven demand rides on
+                # top of the same bars, decision and fill alike:
+                # this cell's packet record measured prices
+                # overstating outcomes by this much, and the
+                # counter proved itself on held-out record.
+                if c.get("min_edge") is not None:
+                    c["min_edge"] = c["min_edge"] \
+                        + c["packet_counter_extra_edge"]
+                if c.get("fill_min_edge") is not None:
+                    c["fill_min_edge"] = c["fill_min_edge"] \
+                        + c["packet_counter_extra_edge"]
             if c.get("lane") == "kalshi":
                 # This pick's own latest safe entry and size, with
                 # learning in, saved with it even when an earlier
@@ -3734,11 +3776,31 @@ class PickChain:
             self.hive.resolve_exit_approvals(
                 "coins-campaign:%s" % r["external_id"], why)
         self._keeper_sync(r["id"], now)
-        # The HISTORY/RECORDS crew reads this settled row on its
-        # own pass (records background pass -> architecture
-        # .history_cycle) and feeds corrections back. A picker
-        # finishing a trade does NOT run history work: analyzers
-        # analyze, pickers pick, history analyzes records.
+        # The finish fires the evidence EVENT (events.py): this
+        # settled row is the history crew's trigger, so the alert
+        # lands in the record at this moment and the crew's next
+        # pass runs its analysts on the event, throttle bypassed
+        # -- not up to ten minutes later on the backstop cadence.
+        # A picker finishing a trade still does NOT run history
+        # work itself: analyzers analyze, pickers pick, history
+        # analyzes records; the finish only fires the alert.
+        try:
+            from . import events
+            from .money import platform_of_lane
+            events.emit_evidence(
+                self.farm, events.SETTLEMENT,
+                "Pick %s (%s) finished %s: $%.2f after fees. New "
+                "graded evidence for the %s analysts."
+                % (r["id"], r.get("symbol") or r.get("lane"),
+                   terminal, pnl,
+                   platform_of_lane(r.get("lane"))),
+                platform=platform_of_lane(r.get("lane")),
+                market_key=r.get("symbol"),
+                payload={"pick_id": r["id"], "lane": r.get("lane"),
+                         "pnl": pnl, "terminal": terminal},
+                now=now)
+        except Exception:
+            pass
         return pnl
 
     def _exit_kalshi(self, r, bids, now, why):
@@ -4213,43 +4275,13 @@ class PickChain:
                     ("permission", "selected", "source", "action",
                      "approval_id")})
                 self._role(r["id"], "Risk", "exit", why, numbers, now)
-                if decision["action"] != "exit":
-                    # Ask me first, chosen or not: adding pauses, one
-                    # deduped approval waits, and nothing is sold.
-                    # The alert is created/updated HERE, this check
-                    # (#267 got no alert; #311 kept a stale one).
-                    from .alerts import sync_exit_alerts
-                    sync_exit_alerts(self.farm, now)
-                    fallback = decision.get("fallback") or {}
-                    first = decision.get("first_requested_ts")
-                    if fallback.get("selected") and first and \
-                            now - first >= fallback[
-                                "no_answer_seconds"] and bids:
-                        # ONLY your explicit pre-agreed fallback,
-                        # default off, after his own seconds.
-                        text = (why + " Your pre-agreed fallback "
-                                "seconds passed with no answer, so "
-                                "it sold to the real buyers in this "
-                                "book.")
-                        self._role(r["id"], "Exit Manager", "exit",
-                                   text, numbers, now)
-                        self._exit_kalshi(r, bids, now, text)
-                        out.append((r["id"], "EXIT")); continue
-                    text = decision["text"]
-                    self.farm.ex(
-                        "UPDATE dynamic_picks SET monitor_state='PAUSE',"
-                        "reason=? WHERE id=?", (text, r["id"]))
-                    self._role(r["id"], "Exit Manager", "pause", text,
-                               numbers, now)
-                    out.append((r["id"], "PAUSE"))
-                else:
-                    self._role(r["id"], "Exit Manager", "exit",
-                               why + " Planned sell, not a kill. "
-                               "Selling to the real buyers in this "
-                               "book, fees counted; what nobody buys "
-                               "stays in and tries again.", numbers, now)
-                    self._exit_kalshi(r, bids, now, why)
-                    out.append((r["id"], "EXIT"))
+                self._role(r["id"], "Exit Manager", "exit",
+                           why + " Planned sell, not a kill. "
+                           "Selling to the real buyers in this "
+                           "book, fees counted; what nobody buys "
+                           "stays in and tries again.", numbers, now)
+                self._exit_kalshi(r, bids, now, why)
+                out.append((r["id"], "EXIT"))
             elif not bids:
                 why = "Paused: nobody is buying right now. Nothing added."
                 self.farm.ex("UPDATE dynamic_picks SET monitor_state='PAUSE',"

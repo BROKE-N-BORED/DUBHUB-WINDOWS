@@ -160,9 +160,11 @@ CREATE TABLE IF NOT EXISTS edge_reviews(
  summary TEXT);
 """
 
-# Seconds between automatic review passes -- a pass schedule
-# shared with the allocation analyst, not a bound on how far or
-# whether a value may move.
+# BACKSTOP cadence only (events.py): the review's real trigger
+# is new graded evidence landing, which runs it on the event
+# with this throttle bypassed. This number only catches
+# evidence that arrived without an event; it is not a bound on
+# how far or whether a value may move.
 REVIEW_THROTTLE = 600
 
 # Priors: the values the gates were fixed at when this worker
@@ -1154,13 +1156,16 @@ class EdgeAnalyst:
         return []
 
 
-def review_all(farm, now):
-    """One throttled pass over every platform's edge demands, run
-    by the history cycle beside the allocation review. Returns
-    {platform: [adjustments]}."""
+def review_all(farm, now, force=False):
+    """One pass over every platform's edge demands, run by the
+    history cycle beside the allocation review. The trigger is
+    the evidence event (force=True from history_cycle the
+    moment new graded material lands); REVIEW_THROTTLE is the
+    backstop cadence for evidence that arrived without an
+    event. Returns {platform: [adjustments]}."""
     ensure_schema(farm)
     last = _num(farm.get_setting("edge_last_review")) or 0.0
-    if now - last < REVIEW_THROTTLE:
+    if not force and now - last < REVIEW_THROTTLE:
         return {}
     farm.set_setting("edge_last_review", repr(now))
     out = {}

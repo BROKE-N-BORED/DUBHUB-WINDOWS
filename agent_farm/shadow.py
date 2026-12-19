@@ -634,9 +634,28 @@ def grade_kalshi_shadow(farm, now):
                 (t["exit_ts"], t["exit_price"], t["pnl"], now,
                  t["id"]))
         return 1
-    return changed + _grading_job(farm, "kalshi-shadow-settled",
-                                  items, _settled_work,
-                                  apply_settled, now)
+    settled = _grading_job(farm, "kalshi-shadow-settled",
+                           items, _settled_work,
+                           apply_settled, now)
+    if settled:
+        # Closed shadow outcomes are the learning ledger's raw
+        # material: the grading landing IS the evidence event
+        # (events.py), fired now so the history crew's learning
+        # pass runs on it instead of finding the rows whenever
+        # the backstop cadence happens to land.
+        try:
+            from . import events
+            events.emit_evidence(
+                farm, events.GRADING,
+                "%d Kalshi shadow outcome%s just closed and "
+                "graded. New graded evidence for the learning "
+                "crew and the analysts."
+                % (settled, "" if settled == 1 else "s"),
+                platform="kalshi",
+                payload={"shadow_closed": settled}, now=now)
+        except Exception:
+            pass
+    return changed + settled
 
 # -- daily coins, exactly as tested ----------------------------------------
 

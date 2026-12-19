@@ -117,16 +117,15 @@ PRIORITY_CADENCE = {
 # Bump when backtest math changes: setup evidence is saved across
 # processes, keyed to the history record and the setup numbers.
 EVIDENCE_CACHE_VERSION = 2
-# Emergency Stop and kill permission are different things, on
+# Emergency Stop and planned sells are different things, on
 # purpose. The stop blocks every new entry and new trading work at
 # once, but a trade already in stays watched under its own plan; it
 # is never dumped just because the stop was pressed. SELL is the
-# trade's own planned exit and always executes in paper. Kill
-# permission below is only your manual/emergency-stop choice
-# for important trades; it never blocks a planned sell.
-EXIT_PERMISSIONS = ("auto", "ask")
-EXIT_PERMISSION_LABELS = {"auto": "Auto-kill OK", "ask": "Ask me first"}
-EXIT_PERMISSION_SCOPES = ("trade", "type", "lane")
+# trade's own planned exit and always executes in paper; the only
+# manual close is his Kill button (kill_trade_by_joshua). The old
+# Ask-me-first/auto-kill permission apparatus was removed in the
+# v2.4.2 merge: it had no production caller, and a planned sell
+# never read it.
 STOP_TEXT = ("Emergency Stop is on. No new trades, scans or trading "
              "work will start. Trades already in stay watched under "
              "their own plans and are not dumped.")
@@ -1796,165 +1795,6 @@ class TradingHive:
         self.audit("emergency_resume", state["text"], {}, ts=now)
         return state
 
-    @staticmethod
-    def _permission_name(permission):
-        text = str(permission or "").strip().lower().replace("-", " ")
-        text = " ".join(text.replace("_", " ").split())
-        return {"auto": "auto", "auto kill": "auto",
-                "auto kill ok": "auto", "ask": "ask",
-                "ask me first": "ask", "admin": "ask",
-                "admin only": "ask"}.get(text)
-
-    def set_exit_permission(self, scope, key, permission, now=None):
-        """your choice for one trade, type or lane.
-
-        Stable keys the lanes actually use: trade
-        'kalshi-pick:12' / 'kalshi-paper:3' / 'coins-campaign:4',
-        type 'kalshi-15m' / 'coins-cycle_grid', lane 'kalshi' /
-        'coins'. An empty permission clears the choice back to
-        unchosen, which still means Ask me first."""
-        now = time.time() if now is None else now
-        scope = str(scope or "").strip().lower()
-        key = str(key or "").strip()
-        if scope not in EXIT_PERMISSION_SCOPES or not key:
-            raise ValueError("Pick one trade, type or lane first.")
-        if permission in (None, "", "none", "unchosen"):
-            self.farm.ex(
-                "DELETE FROM trade_exit_permissions "
-                "WHERE scope=? AND key=?", (scope, key))
-            return {"scope": scope, "key": key, "permission": "ask",
-                    "label": EXIT_PERMISSION_LABELS["ask"],
-                    "selected": False, "auto": False,
-                    "text": "No choice saved, so it is Ask me first."}
-        name = self._permission_name(permission)
-        if name is None:
-            raise ValueError("Pick Auto-kill OK or Ask me first.")
-        self.farm.ex(
-            "INSERT OR REPLACE INTO trade_exit_permissions"
-            "(scope,key,permission,updated) VALUES(?,?,?,?)",
-            (scope, key, name, now))
-        return {"scope": scope, "key": key, "permission": name,
-                "label": EXIT_PERMISSION_LABELS[name],
-                "selected": True, "auto": name == "auto",
-                "text": "%s %s: %s." % (scope, key,
-                                        EXIT_PERMISSION_LABELS[name])}
-
-    def exit_permissions(self):
-        return self.farm.q(
-            "SELECT * FROM trade_exit_permissions "
-            "ORDER BY scope, key")
-
-    def exit_permission(self, trade=None, lane=None, kind=None,
-                        trade_type=None):
-        """Trade choice first, then type, then lane. No choice at
-        any level is Ask me first, said as unchosen rather than
-        dressed up as a selection you never made."""
-        kind = kind or trade_type
-        # The window groups Kalshi lengths as 15m-or-faster and
-        # longer; an exact type choice still wins over its group.
-        alias = None
-        if str(kind or "").startswith("kalshi-"):
-            alias = ("kalshi-15m" if kind in
-                     ("kalshi-5m", "kalshi-15m") else "kalshi-longer")
-        for scope, key in (("trade", trade), ("type", kind),
-                           ("type", alias), ("lane", lane)):
-            if not key:
-                continue
-            row = self.farm.one(
-                "SELECT * FROM trade_exit_permissions "
-                "WHERE scope=? AND key=?", (scope, str(key).strip()))
-            if row and row["permission"] in EXIT_PERMISSIONS:
-                name = row["permission"]
-                return {"permission": name,
-                        "label": EXIT_PERMISSION_LABELS[name],
-                        "selected": True, "source": scope,
-                        "key": row["key"], "auto": name == "auto",
-                        "text": "%s, chosen for this %s."
-                        % (EXIT_PERMISSION_LABELS[name], scope)}
-        return {"permission": "ask",
-                "label": EXIT_PERMISSION_LABELS["ask"],
-                "selected": False, "source": None, "key": None,
-                "auto": False,
-                "text": "Ask me first. Nothing was preselected."}
-
-    def may_auto_exit(self, trade=None, lane=None, kind=None,
-                      trade_type=None):
-        return self.exit_permission(trade, lane, kind, trade_type)["auto"]
-
-    def request_exit_approval(self, trade, lane=None, kind=None,
-                              reason="", label=None, now=None,
-                              details=None, trade_type=None):
-        """One waiting plain approval per trade, UPDATED in place.
-
-        However many minutes its plan keeps saying exit there is one
-        waiting row, but its reason, buyer price and seconds left are
-        always the newest check's -- pick 311 flipped from "lost
-        enough" to "made its planned profit" and you was still
-        shown the stale first story at the one moment selling paid.
-        Nothing is sold here, ever."""
-        now = time.time() if now is None else now
-        kind = kind or trade_type
-        trade = str(trade or label or lane or "trade")
-        name = label or trade
-        details = details or {}
-        buyer = details.get("best_buyer")
-        seconds = details.get("seconds_left")
-        market = ""
-        if buyer is not None or seconds is not None or \
-                "best_buyer" in details:
-            market = (" Best buyer %s%s." % (
-                "none right now -- nobody is buying, so it could not "
-                "be sold this check" if buyer is None
-                else "%.1f cents" % (buyer * 100),
-                ", %.0f seconds left" % seconds
-                if seconds is not None else ""))
-        detail = ("Ask me first: %s. Its own plan says exit: %s%s "
-                  "Nothing was sold and adding is paused. Only your "
-                  "Kill button can close this fake trade."
-                  % (name, reason or "the plan's exit rule was hit.",
-                     market))
-        for row in self.farm.q(
-                "SELECT * FROM approvals WHERE kind='trade_exit' "
-                "AND status='waiting' ORDER BY id"):
-            try:
-                payload = json.loads(row.get("payload") or "{}")
-            except Exception:
-                payload = {}
-            if payload.get("trade") == trade:
-                first = payload.get("first_requested_ts") or now
-                changed = (payload.get("reason") != reason or
-                           (payload.get("details") or {}).get(
-                               "best_buyer") != buyer)
-                payload.update(lane=lane, type=kind, reason=reason,
-                               label=name, details=details,
-                               first_requested_ts=first,
-                               updated_ts=now,
-                               updates=int(payload.get("updates") or 0)
-                               + 1)
-                self.farm.ex(
-                    "UPDATE approvals SET detail=?,payload=? WHERE id=?",
-                    (detail, json.dumps(payload, default=str),
-                     row["id"]))
-                if changed:
-                    self.audit("exit_approval_updated", detail, payload,
-                               ts=now)
-                return {"approval_id": row["id"], "created": False,
-                        "updated": True, "changed": changed,
-                        "first_requested_ts": first, "text": detail}
-        payload = {"trade": trade, "lane": lane, "type": kind,
-                   "reason": reason, "label": name,
-                   "details": details, "first_requested_ts": now,
-                   "updated_ts": now, "updates": 0}
-        approval_id = self.farm.ex(
-            "INSERT INTO approvals(kind,detail,payload,created) "
-            "VALUES('trade_exit',?,?,?)",
-            (detail, json.dumps(payload, default=str),
-             saved_stamp(now)))
-        self.audit("exit_approval", detail, payload, ts=now)
-        return {"approval_id": approval_id, "created": True,
-                "updated": False, "changed": True,
-                "first_requested_ts": now, "text": detail}
-
     def resolve_exit_approvals(self, trade, result="",
                                status="closed_without_approval"):
         """Close a waiting exit because the trade ended some other
@@ -1975,71 +1815,6 @@ class TradingHive:
                     (status, result, row["id"]))
                 done += 1
         return done
-
-    # -- pre-agreed no-answer fallback: default OFF, nothing picked --
-    def set_exit_fallback(self, scope, key, choice=None,
-                          no_answer_seconds=None, by_joshua=False,
-                          now=None):
-        """your own pre-agreed fallback, or nothing.
-
-        Shipped and unchosen state is OFF: Ask me first means ask,
-        forever, and no code here sells. Only an explicit call
-        carrying ``by_joshua=True`` (his button, never a worker) may
-        save "sell_if_no_answer" with the seconds HE picked; an
-        empty choice clears it back to off."""
-        if not by_joshua:
-            return {"ok": False, "selected": False,
-                    "text": "Only you can choose a no-answer "
-                            "fallback. It stays off; nothing is sold."}
-        scope, key = str(scope or "").lower(), str(key or "").strip()
-        if scope not in EXIT_PERMISSION_SCOPES or not key:
-            raise ValueError("Pick one trade, type or lane first.")
-        setting = "exit_fallback:%s:%s" % (scope, key)
-        if choice in (None, "", "none", "off", "unchosen"):
-            self.farm.set_setting(setting, "")
-            return self.exit_fallback(**{scope: key} if scope != "type"
-                                      else {"kind": key})
-        if choice != "sell_if_no_answer":
-            raise ValueError("Fallback is off, or sell if I do not "
-                             "answer in the seconds I pick.")
-        seconds = float(no_answer_seconds or 0)
-        if not 15 <= seconds <= 86400:
-            raise ValueError("Pick how many seconds to wait for you, "
-                             "15 to 86400.")
-        self.farm.set_setting(setting, json.dumps(
-            {"choice": choice, "no_answer_seconds": seconds,
-             "chosen_ts": time.time() if now is None else now}))
-        return {"ok": True, "selected": True, "choice": choice,
-                "no_answer_seconds": seconds, "scope": scope,
-                "key": key,
-                "text": "Your choice: if you do not answer in %.0f "
-                        "seconds, sell to the real buyers then. "
-                        "Clear it any time and it is off again."
-                        % seconds}
-
-    def exit_fallback(self, trade=None, lane=None, kind=None):
-        for scope, key in (("trade", trade), ("type", kind),
-                           ("lane", lane)):
-            if not key:
-                continue
-            try:
-                saved = json.loads(self.farm.get_setting(
-                    "exit_fallback:%s:%s" % (scope, key), "") or "{}")
-            except Exception:
-                saved = {}
-            if saved.get("choice") == "sell_if_no_answer" and \
-                    saved.get("no_answer_seconds"):
-                return {"selected": True, "scope": scope, "key": key,
-                        "choice": saved["choice"],
-                        "no_answer_seconds":
-                            float(saved["no_answer_seconds"]),
-                        "text": "Your pre-agreed fallback: sell if "
-                                "you do not answer in %.0f seconds."
-                                % float(saved["no_answer_seconds"])}
-        return {"selected": False, "choice": None,
-                "no_answer_seconds": None,
-                "text": "No fallback chosen. Ask me first means it "
-                        "keeps asking and sells nothing."}
 
     def exit_decision(self, trade=None, lane=None, kind=None,
                       reason="", label=None, now=None, details=None,
@@ -2153,6 +1928,22 @@ class TradingHive:
                     "buyers for $%.2f after fees. Result $%.2f."
                     % (sold, proceeds, pnl))
             self.resolve_exit_approvals(key, text)
+            # A finished trade is graded evidence the moment it
+            # finishes (events.py): fire the event here too, so
+            # the analysts run on it in the history crew's next
+            # pass rather than whenever the backstop cadence
+            # happens to notice a settled row.
+            try:
+                from . import events
+                events.emit_evidence(
+                    self.farm, events.SETTLEMENT,
+                    "Kalshi paper trade %s finished by your kill: "
+                    "$%.2f after fees. New graded evidence for "
+                    "the Kalshi analysts." % (key, pnl),
+                    platform="kalshi",
+                    payload={"trade": key, "pnl": pnl}, now=now)
+            except Exception:
+                pass
         self.audit("admin_kill", text,
                    {"trade": key, "sold": sold,
                     "remaining": remaining, "pnl": pnl}, ts=now)
@@ -2686,6 +2477,59 @@ class TradingHive:
                     got_ts=(old or {}).get("last_ok"),
                     expected="lane check", got=str(status),
                     detail=str(detail or ""))
+            except Exception:
+                pass   # a heartbeat must never lose the poll
+            if reason == "error":
+                # A lane error is an EVENT (events.py): the
+                # alert fires at this moment, in this heartbeat,
+                # not when some later check notices the lane has
+                # been stale. It fires on the transition -- the
+                # lane going wrong, or failing a new way -- not
+                # on every repeated beat of the same failure,
+                # which the first alert already names.
+                was_ok = old is not None and str(
+                    old.get("status") or "").lower() in (
+                        "ok", "running", "fresh", "success")
+                changed = (old is None or was_ok
+                           or str(old.get("status") or "")
+                           != str(status)
+                           or str(old.get("detail") or "")
+                           != str(detail or ""))
+                if changed:
+                    try:
+                        from . import events
+                        events.emit_alert(
+                            self.farm, events.LANE_ERROR,
+                            "The %s lane just failed a check: %s "
+                            "%s. The failure is on record now, at "
+                            "the moment it happened."
+                            % (lane, status, detail or ""),
+                            "lane.error", platform=lane,
+                            payload={"lane": lane,
+                                     "status": str(status),
+                                     "detail": str(detail or "")},
+                            now=now)
+                    except Exception:
+                        pass   # a heartbeat must never lose the poll
+        elif ok and old is not None and str(
+                old.get("status") or "").lower() == "paused":
+            # Pause expiry is an event too: the lane's own
+            # scheduling woke at the expiry (its due() admits a
+            # check the moment the pause ends) and this first
+            # good heartbeat is that wake landing. The alert
+            # fires here, at the resume -- the pause itself is
+            # untouched and was never shortened.
+            try:
+                from . import events
+                events.emit_alert(
+                    self.farm, events.PAUSE_EXPIRED,
+                    "The %s lane's timed pause expired and the "
+                    "lane is checking again on its own schedule. "
+                    "No timer noticed this late; the lane's own "
+                    "wake at expiry is the trigger."
+                    % lane,
+                    "lane.pause", platform=lane,
+                    payload={"lane": lane}, now=now)
             except Exception:
                 pass   # a heartbeat must never lose the poll
         return {"lane": lane, "last_check": now, "last_ok": last_ok,
@@ -6329,6 +6173,22 @@ class TradingHive:
             graded += 1
         if graded:
             self._write_record_memory()
+            # The grading IS the evidence event (events.py): the
+            # analysts' Kalshi input changed at this moment, so
+            # the alert fires now and the history crew runs on
+            # it in its next pass, not on the backstop cadence.
+            try:
+                from . import events
+                events.emit_evidence(
+                    self.farm, events.GRADING,
+                    "The grader settled %d Kalshi paper trade%s "
+                    "this check. New graded evidence for the "
+                    "Kalshi analysts."
+                    % (graded, "" if graded == 1 else "s"),
+                    platform="kalshi",
+                    payload={"graded": graded}, now=now)
+            except Exception:
+                pass
         return graded
 
     # -- memory and Dreaming ------------------------------------------------

@@ -35,6 +35,19 @@ import time
 VERSION = "packets-v1"
 _DATA_PATH = os.path.join(os.path.dirname(__file__), "data",
                           "packets_v1.json")
+# The v2 packet file (v2.4.2 merge): Polymarket + all-coins cells
+# measured from the real corpora on disk. It imports OVER v1 as a
+# second versioned pass -- v1's Kalshi cells and fit stay on file
+# under their own version, and packets_v1.json stays on disk
+# untouched as the prior version. The v2 file's own version label
+# is the marker; a farm whose data folder has no v2 file simply
+# never imports it.
+VERSION_V2 = "packets-v2-polymarket-coins-allcoins"
+_DATA_NAME_V2 = "packets_v2_polymarket_coins_allcoins.json"
+
+
+def _data_path_v2():
+    return os.path.join(os.path.dirname(_DATA_PATH), _DATA_NAME_V2)
 
 SCHEMA = """
 CREATE TABLE IF NOT EXISTS base_rates(
@@ -68,28 +81,44 @@ def _meta(farm, key):
 
 
 def ensure_packets(farm):
-    """Import the bundled packet file once per version.  Safe to
-    call on every cycle: after the first import it is one indexed
-    lookup.  Returns the imported version or the one on file."""
+    """Import the bundled packet files, once per version.  Safe
+    to call on every cycle: after the first import each is one
+    indexed lookup.  v1 imports first, then the v2 file (the live
+    packet file since the v2.4.2 merge) imports over it under its
+    own version label; each version's rows are deleted and
+    rewritten only under that version, so the prior version's
+    cells and fits stay on file.  Returns the v1 version or the
+    one on file."""
     ensure_schema(farm)
     have = _meta(farm, "version")
-    if have == VERSION:
-        return have
-    if not os.path.exists(_DATA_PATH):
-        return have
+    if have != VERSION:
+        if _import_packet_file(farm, _DATA_PATH, VERSION, "version"):
+            have = VERSION
+    if _meta(farm, "version_v2") != VERSION_V2:
+        _import_packet_file(farm, _data_path_v2(), VERSION_V2,
+                            "version_v2")
+    return have
+
+
+def _import_packet_file(farm, path, version, meta_key):
+    """One versioned packet file into the farm's tables.  Returns
+    True when the file was there, carried the expected version
+    label, and imported."""
+    if not os.path.exists(path):
+        return False
     try:
-        with open(_DATA_PATH, encoding="utf-8") as fh:
+        with open(path, encoding="utf-8") as fh:
             payload = json.load(fh)
     except Exception:
-        return have
-    if payload.get("version") != VERSION:
-        return have
+        return False
+    if payload.get("version") != version:
+        return False
     now = time.time()
     with farm.lock:
         farm.db.execute("DELETE FROM base_rates WHERE version=?",
-                        (VERSION,))
+                        (version,))
         farm.db.execute("DELETE FROM calibration_fits "
-                        "WHERE version=?", (VERSION,))
+                        "WHERE version=?", (version,))
         for cell in payload.get("base_rates", []):
             farm.db.execute(
                 "INSERT INTO base_rates(lane,band_lo,band_hi,"
@@ -103,7 +132,7 @@ def ensure_packets(farm):
                  int(cell["n"]), int(cell["wins"]),
                  float(cell["rate"]), cell.get("price_mean"),
                  cell.get("brier"), cell.get("source") or "",
-                 VERSION, now))
+                 version, now))
         if payload.get("coin_reference"):
             farm.db.execute(
                 "INSERT INTO packets_meta(key,value) VALUES"
@@ -124,14 +153,14 @@ def ensure_packets(farm):
                  fit.get("brier_cal"), fit.get("skill"),
                  1 if fit.get("steers") else 0,
                  fit.get("fitted_ts") or now,
-                 fit.get("source") or "", VERSION,
+                 fit.get("source") or "", version,
                  fit.get("plain") or ""))
         farm.db.execute(
-            "INSERT INTO packets_meta(key,value) VALUES('version',?) "
+            "INSERT INTO packets_meta(key,value) VALUES(?,?) "
             "ON CONFLICT(key) DO UPDATE SET value=excluded.value",
-            (VERSION,))
+            (meta_key, version))
         farm.db.commit()
-    return VERSION
+    return True
 
 
 def base_rate(farm, lane, prob, category=None, horizon=None,
@@ -260,7 +289,8 @@ def packets_summary(farm, now=None):
     report: what was loaded, from which corpus, and each fit's
     verdict in plain words."""
     ensure_packets(farm)
-    out = {"version": _meta(farm, "version"), "lanes": {}}
+    out = {"version": _meta(farm, "version_v2")
+           or _meta(farm, "version"), "lanes": {}}
     rows = farm.q("SELECT lane, source, COUNT(*) cells, "
                   "SUM(n) samples, MIN(band_lo) lo FROM base_rates "
                   "GROUP BY lane, source")

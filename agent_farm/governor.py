@@ -104,11 +104,11 @@ PRIOR_COOLDOWN_LOSSES = 3      # prior streak that starts a cooldown
 PRIOR_COOLDOWN_SECONDS = 1800  # prior cooldown: 30 minutes
 PRIOR_LOCKOUT_SKILL = -0.02    # prior lockout skill bar
 PRIOR_LOCKOUT_DRAWDOWN = 0.05  # prior lockout drawdown bar
-DEFAULT_ALLOWANCE = 1000.0
 
-# Operational cadence for the analyst pass, the same ~10-minute
-# rhythm the allocation and edge analysts keep. It times WHEN
-# the worker reviews; it governs no value.
+# BACKSTOP cadence only (events.py): the review's real trigger
+# is new graded evidence landing, which runs it on the event
+# with this throttle bypassed. The cadence only catches
+# evidence that arrived without an event; it governs no value.
 REVIEW_THROTTLE = 600
 
 PRIORS = {
@@ -174,16 +174,65 @@ def _exists(farm, table):
 
 
 def _allowance(farm):
-    """The one fake allowance, from the settings table.  An
-    untyped or unreadable allowance falls back to 1000, the same
-    fallback the pick chain's own test numbers use, so a drawdown
-    share is always against a stated whole."""
+    """The whole the governor measures drawdown against: the
+    account's recorded allowance (the dyn_allowance setting the
+    money setup wrote). If that setting is missing or unreadable,
+    the fallback is the account's own real recorded money -- the
+    worth the money ledger itself states (money.unified_money)
+    -- never an invented number. If neither record states a
+    whole, this returns None and the governor SKIPS (see
+    protection/evaluate): a records_failure alert fires and the
+    reason is recorded, rather than a drawdown share being
+    computed against a made-up 1000."""
     value = None
     try:
         value = _num(farm.get_setting("dyn_allowance", ""))
     except Exception:
         value = None
-    return value if value and value > 0 else DEFAULT_ALLOWANCE
+    if value and value > 0:
+        return value
+    try:
+        from . import money
+        worth = _num((money.unified_money(farm.db) or {}).get(
+            "worth"))
+    except Exception:
+        worth = None
+    return worth if worth and worth > 0 else None
+
+
+ALLOWANCE_MISSING_REASON = (
+    "Governor skipped: the account's allowance is not recorded "
+    "and its money ledger states no whole to measure drawdown "
+    "against, so no governing value was judged and nothing was "
+    "sized against an invented number.")
+
+
+def _note_allowance_missing(farm, lane, now):
+    """The records_failure EVENT for a skipped governor: fires
+    on the transition into the skipped state only (the lane's
+    saved governor_state row is the record), so a standing
+    missing allowance alerts once, not on every evaluation."""
+    try:
+        prev = farm.one("SELECT reason FROM governor_state "
+                        "WHERE lane=?", (str(lane or ""),))
+    except Exception:
+        prev = None
+    if prev and (prev.get("reason") or "").startswith(
+            "Governor skipped:"):
+        return
+    try:
+        from . import events
+        events.emit_alert(
+            farm, events.RECORDS_FAILURE,
+            "The governor for %s skipped: the account's "
+            "allowance (dyn_allowance) is missing or unreadable "
+            "and the money ledger states no whole either. No "
+            "governing value was judged against an invented "
+            "number." % (lane,),
+            "governor.evaluate", platform=None,
+            payload={"lane": str(lane or "")}, now=now)
+    except Exception:
+        pass
 
 
 def params_for(farm, lane, create=True):
@@ -459,7 +508,9 @@ def lane_metrics(farm, lane, now=None):
         "brier_market": None if brier_market is None
         else round(brier_market, 6),
         "allowance": allowance,
-        "drawdown": round(drawdown_dollars / allowance, 6),
+        "allowance_missing": allowance is None,
+        "drawdown": (None if allowance is None else
+                     round(drawdown_dollars / allowance, 6)),
         "drawdown_dollars": round(drawdown_dollars, 6),
         "consecutive_losses": streak,
         "streak_loss_ts": streak_loss_ts,
@@ -526,6 +577,15 @@ def protection(farm, lane, now=None):
     params = params_for(farm, lane, create=False)
     metrics = lane_metrics(farm, lane, now)
     drawdown = metrics["drawdown"]
+    if drawdown is None:
+        # No recorded whole exists to measure a drawdown share
+        # against (see _allowance): the governor SKIPS this
+        # lane -- fraction 0 through the blocked path, the
+        # reason recorded in the state row, and a
+        # records_failure alert on the transition (evaluate).
+        return {"multiplier": 1.0, "blocked": True,
+                "skipped": True, "reason": ALLOWANCE_MISSING_REASON,
+                "cooldown_until": None, "metrics": metrics}
     taper_full = float(params["taper_full"])
     taper_floor = float(params["taper_floor"])
     if drawdown <= 0.0 or taper_full <= 0:
@@ -616,6 +676,10 @@ def evaluate(farm, lane, now=None):
     params = params_for(farm, lane, create=False)
     verdict = protection(farm, lane, now)
     metrics = verdict["metrics"]
+    if verdict.get("skipped"):
+        # Transition-guarded alert, read against the state row
+        # this evaluation is about to overwrite.
+        _note_allowance_missing(farm, lane, now)
     fraction = _fraction_for(metrics["skill"], verdict["blocked"],
                              params)
     out = {
@@ -862,6 +926,26 @@ class GovernorAnalyst:
         rows = _finished_picks(farm, lane)
         allowance = _allowance(farm)
         metrics = lane_metrics(farm, lane, now)
+        if allowance is None:
+            # No recorded whole (see _allowance): the review
+            # SKIPS -- the skip is written to the reviews record
+            # and evaluate() records the verdict + the
+            # records_failure alert. Nothing is judged against
+            # an invented number.
+            plain = ("%s governor review skipped: the account's "
+                     "allowance is not recorded and the money "
+                     "ledger states no whole, so no governing "
+                     "value was judged against an invented "
+                     "number." % lane.capitalize())
+            farm.ex("INSERT INTO governor_reviews(ts, lane, plain, "
+                    "evidence) VALUES(?,?,?,?)",
+                    (now, lane, plain, json.dumps(
+                        {"lane": lane,
+                         "skipped": "allowance_missing"},
+                        default=str)))
+            evaluate(farm, lane, now)
+            return {"lane": lane, "skipped": plain,
+                    "adjustments": []}
         adjustments = []
         evidence = {"lane": lane,
                     "finished_picks": len(rows),
@@ -1149,11 +1233,13 @@ class GovernorAnalyst:
                 "params": params_for(farm, lane, create=False)}
 
 
-def review_all(farm, now=None):
+def review_all(farm, now=None, force=False):
     """Every lane's governor analyst reviews its own record.
     Run by the history/records crew beside the allocation and
-    edge analysts, throttled on the same rhythm; the analysts
-    write governing values and records, never picks."""
+    edge analysts when new graded evidence lands (force=True
+    on the evidence event); REVIEW_THROTTLE is the backstop
+    cadence only. The analysts write governing values and
+    records, never picks."""
     now = time.time() if now is None else float(now)
     ensure_schema(farm)
     try:
@@ -1161,7 +1247,7 @@ def review_all(farm, now=None):
                      or 0)
     except Exception:
         last = 0.0
-    if now - last < REVIEW_THROTTLE:
+    if not force and now - last < REVIEW_THROTTLE:
         return {"skipped": "the governor analysts reviewed "
                            "%.0fs ago" % (now - last)}
     farm.set_setting("governor_last_review", str(now))

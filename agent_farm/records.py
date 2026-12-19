@@ -66,6 +66,7 @@ from .timeutil import local_date, local_datetime, parse_saved_time
 from .platform_layer import lock_handle, unlock_handle
 import hashlib
 import json
+import os
 import re
 import sqlite3
 import time
@@ -95,7 +96,21 @@ FLAGGED_WHY = {
     "kalshi_paper": "A paper trade is evidence; only a person removes one.",
 }
 CHECK_INTERVAL_SECONDS = 86400     # the daily records pass
+# BACKSTOP only: a failed pass fires its alert at the moment it
+# fails (run_due, events.py); this hour is just when the retry
+# happens if nothing sooner triggers a pass.
 RETRY_SECONDS = 3600               # after a failed pass, not every poll
+# The database-size EVENT (events.py): when the file's free
+# pages -- space deleted rows left behind, reclaimable by the
+# keeper's pass -- cross BOTH of these measured lines, and the
+# file has also grown DB_GROWTH_STEP_BYTES past the size at
+# which the last threshold pass ran, the threshold itself is
+# the trigger: an alert fires and a maintenance pass runs on
+# the event, instead of the growth waiting for the daily pass
+# to notice it. The daily pass remains the backstop.
+DB_FREELIST_MIN_BYTES = 128 * 1024 * 1024      # 128 MiB freeable
+DB_FREELIST_MIN_FRACTION = 0.20                # and 20% of the file
+DB_GROWTH_STEP_BYTES = 128 * 1024 * 1024       # per threshold pass
 # Fallback only, for a farm with no trading hive attached; the live
 # thresholds come from farm.trading.lane_status() when it exists.
 LANE_STALE_SECONDS = {"kalshi-5m": 360, "kalshi-15m": 180,
@@ -774,6 +789,229 @@ def _stamp(ts):
             local_datetime(ts).strftime("%Y-%m-%d %H:%M"))
 
 
+# -- storage: tiered retention, rollup, bounded verification -------------
+# The record grows by hundreds of thousands of rows a day, and most
+# of the growth is not evidence: snapshots and scans re-saved every
+# cycle, request ledgers, picker decisions nobody reads back, swarm
+# and hive work logs. A full integrity check or VACUUM over the
+# whole file takes minutes on the machine this runs on, so the old
+# shape -- one big check, settings a person had to set, nothing
+# happening until then -- failed twice over: the check timed out
+# and the settings were never set.
+#
+# The tiers, by what the program's own readers demonstrably use:
+# * EVIDENCE stays in the live database, untouched: picks, roles,
+#   trade records, fills, campaigns, graded outcomes, adjustments,
+#   the audit chain. The keeper's law above is unchanged.
+# * ROLLUP families are read in aggregate or not at all past a
+#   window: snapshots/scans/books (counts and latest rows),
+#   the request ledger (last two hours), picker decisions and
+#   coordinator records (latest only), superseded Polymarket
+#   candidate judgements (the analyst reduces them to the latest
+#   per market per day before it reads anything), swarm/hive work
+#   logs (the last few hundred per lead). Past the window the raw
+#   rows move to a verified archive file beside the database --
+#   the same copy-verify-then-remove pattern archive() uses --
+#   and the aggregates every reader actually uses are kept in
+#   rollup tables, so a count taken before archiving and the same
+#   count taken after agree exactly.
+# * EXPIRED CACHE rows (provider_cache past their own expiry) are
+#   never served again by their own reader, so they are deleted
+#   under the writer's own housekeeping rule, counted, no archive.
+#
+# The windows are the records crew's own parameters, recorded in
+# records_params with the read that justifies each one -- not a
+# settings panel for a person. The four dormant settings the old
+# maintenance() read (records_retention_days,
+# records_retention_remove, records_backup_keep, records_compact)
+# are retired: nothing reads them any more.
+#
+# Space comes back in slices: archive slices free pages to the
+# freelist, which new writes reuse, so the file stops growing from
+# exhaust the day this starts. Switching the file to incremental
+# auto-vacuum needs one full VACUUM first (SQLite's rule, not a
+# choice); enable_incremental_vacuum() is that maintenance-window
+# operation, by name, backed up first, and after it the pass
+# returns vacuum_page_budget pages per pass. Verification is a
+# rotation: each pass reads one bounded chunk of one or more
+# tables end to end (every page decoded, index counts reconciled,
+# foreign keys checked), writes the verdict to records_verify_state
+# and process_events, and covers the whole database over a
+# rotation instead of timing out on one full check.
+
+STORAGE_SCHEMA = """
+CREATE TABLE IF NOT EXISTS records_params(
+ param TEXT PRIMARY KEY, value TEXT, basis TEXT, updated_ts REAL);
+CREATE TABLE IF NOT EXISTS records_rollup_counts(
+ table_name TEXT, day_start REAL, rows INTEGER,
+ PRIMARY KEY(table_name, day_start));
+CREATE TABLE IF NOT EXISTS records_archive_ts(
+ table_name TEXT, ts REAL, PRIMARY KEY(table_name, ts));
+CREATE TABLE IF NOT EXISTS arb_rollup(
+ class TEXT PRIMARY KEY, rows INTEGER DEFAULT 0,
+ max_net REAL, max_ts REAL);
+CREATE TABLE IF NOT EXISTS records_archive_ledger(
+ id INTEGER PRIMARY KEY, ts REAL, table_name TEXT, kind TEXT,
+ archive_path TEXT, rows INTEGER, sha256 TEXT, detail TEXT);
+CREATE TABLE IF NOT EXISTS records_verify_state(
+ table_name TEXT PRIMARY KEY, rotation INTEGER DEFAULT 0,
+ last_ok INTEGER, ok_ts REAL, rows INTEGER, max_rowid INTEGER,
+ checksum TEXT, upto INTEGER DEFAULT 0, chunk_rows INTEGER DEFAULT 0,
+ chunk_checksum TEXT, last_pass_ts REAL, detail TEXT);
+CREATE TABLE IF NOT EXISTS provider_request_rollup(
+ day_start REAL, host TEXT, lane TEXT, outcome TEXT, n INTEGER,
+ PRIMARY KEY(day_start, host, lane, outcome));
+CREATE TABLE IF NOT EXISTS decisions_rollup(
+ day_start REAL, table_name TEXT, platform TEXT, decision TEXT,
+ n INTEGER, PRIMARY KEY(day_start, table_name, platform, decision));
+CREATE TABLE IF NOT EXISTS coord_rollup(
+ day_start REAL, table_name TEXT, n INTEGER,
+ PRIMARY KEY(day_start, table_name));
+CREATE TABLE IF NOT EXISTS swarm_rollup(
+ day_start REAL, table_name TEXT, lead TEXT, kind TEXT, status TEXT,
+ n INTEGER, PRIMARY KEY(day_start, table_name, lead, kind, status));
+CREATE TABLE IF NOT EXISTS candidate_rollup(
+ market_id TEXT PRIMARY KEY, rows_archived INTEGER DEFAULT 0,
+ refused_archived INTEGER DEFAULT 0);
+CREATE TABLE IF NOT EXISTS candidate_rollup_reason(
+ reason TEXT PRIMARY KEY, n INTEGER DEFAULT 0, max_ts REAL);
+CREATE TABLE IF NOT EXISTS candidate_archive_ts(
+ ts REAL PRIMARY KEY);
+"""
+
+STORAGE_PARAMS = {
+    "snapshot_live_days": (
+        "14", "Row-level readers of snapshots, scans and books use "
+        "the latest row or the last hour (maker lane, pairs, exits); "
+        "analytics rebuilds features only for windows settled "
+        "inside two weeks; the learning source counts are carried "
+        "by records_rollup_counts forever, and downloaded history "
+        "stays in the main record by the archive law above."),
+    "ledger_live_hours": (
+        "48", "The request ledger is read for pacing and freshness "
+        "over two hours at most (data_freshness, the 429 streak "
+        "window). Forty-eight hours is twenty-four times the "
+        "demonstrated read."),
+    "decision_live_days": (
+        "7", "Picker decisions, pick-team checks and coordinator "
+        "compilations/distributions have no program reader past the "
+        "latest compilation and the latest distribution per "
+        "platform and role. Seven days stay live for a person "
+        "reading the record; counts live on in the rollups."),
+    "candidate_reduce_days": (
+        "2", "The edge analyst reduces candidate history to the "
+        "latest judgement per market per day before reading it. "
+        "Superseded judgements are archived once their day is two "
+        "days closed; the latest of each day stays live, so the "
+        "analyst's values are unchanged."),
+    "swarm_keep_jobs": (
+        "500", "Swarm and hive readers use the last 60 finished "
+        "workers per lead and role and the newest jobs per lead. "
+        "Five hundred finished jobs per lead stay live, far past "
+        "any demonstrated read."),
+    "swarm_keep_workers": (
+        "200", "The swarm's graded record reads the last 60 "
+        "finished workers per lead and role; 200 stay live."),
+    "verify_row_budget": (
+        "20000", "Rows one verification slice reads. At the "
+        "fattest rows on record that is bounded, chunked work -- "
+        "seconds, never a trading cycle."),
+    "slice_row_budget": (
+        "20000", "Rows one archive slice moves, per family per "
+        "pass."),
+    "vacuum_page_budget": (
+        "4096", "Pages one incremental-vacuum slice returns "
+        "(about 16 MB at 4 KB pages)."),
+    "full_check_max_pages": (
+        "50000", "Under about 200 MB the daily pass still runs "
+        "the full integrity check. Past it, the rotating "
+        "verification is the gate: a full check on the live record "
+        "takes minutes and already times out."),
+    "storage_interval_seconds": (
+        "600", "The storage pass runs on the history crew's own "
+        "cadence, at most once in ten minutes."),
+}
+
+# Snapshot/scan/book tables the storage slices archive, in the
+# archive() pattern. kalshi_snapshots rows with source='historical'
+# are never in a slice: downloaded history stays (see archive()).
+SNAPSHOT_ARCHIVE_TABLES = tuple(dict.fromkeys(
+    t for t in ARCHIVE_TABLES + ("polymarket_snapshots",
+                                 "spot_orderbooks")
+    if t != "kalshi_snapshots"))
+# kalshi_snapshots is NOT in the automatic rotation, on the
+# readers' own evidence: learning's market baseline reads every
+# live Kalshi snapshot there is (best per settled window, no
+# limit) and its base-rate estimator reads settled-window
+# snapshots newest-first by the thousand. Those rows are the
+# market record those analysts are built on, so they stay live
+# like the downloaded history does. The by-name archive() path
+# is unchanged.
+DECISION_TABLES = ("picker_decisions", "pick_team_checks",
+                   "coord_compilations", "coord_distributions")
+# Append-only by design: a completed verification whose row count
+# and last rowid stand still while its checksum moves means the
+# content was changed under the record, and that stays loud.
+APPEND_ONLY_TABLES = ("trade_records", "records_audit",
+                      "trading_audit")
+SWARM_TERMINAL = ("done", "failed", "refused", "skipped")
+
+
+def _day_start(ts):
+    """The local day boundary at or before a saved time."""
+    return datetime.combine(local_date(ts), day_time.min).timestamp()
+
+
+def archived_rows_before(farm, table, ts):
+    """Rows of one table that storage slices have archived away
+    with a saved time before ``ts``, from records_rollup_counts.
+
+    Exact for any ``ts`` at or past the table's archive horizon
+    (every archived row is older than the horizon); inside the
+    horizon it counts whole archived days only, a floor. Readers
+    that count history before "now" (learning's source counts)
+    always ask past the horizon, so their totals are exact and a
+    count taken before archiving equals the same count after.
+    """
+    db = farm.db
+    if not _has_table(db, "records_rollup_counts"):
+        return 0
+    horizon = None
+    if _has_table(db, "records_params"):
+        row = db.execute(
+            "SELECT value FROM records_params WHERE param=?",
+            ("archive_horizon:" + table,)).fetchone()
+        if row:
+            try:
+                horizon = float(row[0])
+            except (TypeError, ValueError):
+                horizon = None
+    if horizon is not None and ts >= horizon:
+        row = db.execute(
+            "SELECT COALESCE(SUM(rows),0) FROM records_rollup_counts "
+            "WHERE table_name=?", (table,)).fetchone()
+        return int(row[0] or 0)
+    row = db.execute(
+        "SELECT COALESCE(SUM(rows),0) FROM records_rollup_counts "
+        "WHERE table_name=? AND day_start + 86400 <= ?",
+        (table, float(ts))).fetchone()
+    return int(row[0] or 0)
+
+
+def archived_rows_total(farm, table):
+    """Every row of one table the storage slices have archived,
+    from records_rollup_counts. Readers that count a whole table
+    (the price-gap displays count arb_scans) add this to the live
+    count and get the same total they got before the rows moved."""
+    db = farm.db
+    if not _has_table(db, "records_rollup_counts"):
+        return 0
+    row = db.execute(
+        "SELECT COALESCE(SUM(rows),0) FROM records_rollup_counts "
+        "WHERE table_name=?", (table,)).fetchone()
+    return int(row[0] or 0)
+
+
 class RecordsKeeper:
     def __init__(self, farm):
         self.farm = farm
@@ -781,7 +1019,62 @@ class RecordsKeeper:
         with farm.lock:
             farm.db.executescript(SCHEMA)
             farm.db.executescript(TRADE_SCHEMA)
+            farm.db.executescript(STORAGE_SCHEMA)
+            self._seed_storage_params()
             farm.db.commit()
+
+    # -- storage parameters: the records crew's own, recorded ----------
+    def _seed_storage_params(self):
+        """First run only: the crew's working parameters land in
+        records_params with the read that justifies each. After
+        that the table is the record of what the crew runs on;
+        INSERT OR IGNORE never overwrites a standing value."""
+        have = self.db.execute(
+            "SELECT COUNT(*) FROM records_params").fetchone()[0]
+        if have:
+            return
+        now = time.time()
+        for name, (value, basis) in STORAGE_PARAMS.items():
+            self.db.execute(
+                "INSERT OR IGNORE INTO records_params(param,value,"
+                "basis,updated_ts) VALUES(?,?,?,?)",
+                (name, value, basis, now))
+
+    def _param(self, name):
+        row = self.db.execute(
+            "SELECT value FROM records_params WHERE param=?",
+            (name,)).fetchone()
+        if row is not None:
+            return row[0]
+        return STORAGE_PARAMS[name][0]
+
+    def _param_float(self, name):
+        try:
+            return float(self._param(name))
+        except (TypeError, ValueError):
+            return float(STORAGE_PARAMS[name][0])
+
+    def _param_int(self, name):
+        return int(self._param_float(name))
+
+    def _set_param(self, name, value, basis, now):
+        self.db.execute(
+            "INSERT INTO records_params(param,value,basis,updated_ts) "
+            "VALUES(?,?,?,?) ON CONFLICT(param) DO UPDATE SET "
+            "value=excluded.value,basis=excluded.basis,"
+            "updated_ts=excluded.updated_ts",
+            (name, str(value), basis, now))
+
+    def _event(self, process, decision, reason, payload=None, now=None):
+        """A process_events row, the sweep's traceability record.
+        Recording a storage verdict must never break the pass that
+        produced it, so a failure here is swallowed on purpose."""
+        try:
+            from .architecture import record_process_event
+            record_process_event(self.farm, process, decision, reason,
+                                 payload=payload, now=now)
+        except Exception:
+            pass
 
     # -- small storage helpers, row factory or not ---------------------
     @property
@@ -1958,12 +2251,48 @@ class RecordsKeeper:
             trades = self.sync_trade_records(now, limit=picks,
                                              deadline=deadline)
             report = self.daily_trade_report(now)
+            # The database-size EVENT (events.py): the keeper
+            # measures the file it is already holding; if the
+            # reclaimable space crossed the line, the alert
+            # fires in this pass and the maintenance pass runs
+            # on the event below -- the daily boundary is only
+            # the backstop for growth under the line.
+            threshold = None
+            try:
+                threshold = self._db_threshold_event(now)
+            except Exception:
+                threshold = None
+            if threshold is not None:
+                try:
+                    from . import events
+                    events.emit_alert(
+                        self.farm, events.DB_THRESHOLD,
+                        "The records database crossed its size "
+                        "line: %.0f MiB on disk, %.0f MiB of it "
+                        "free pages a keeper pass can reclaim "
+                        "(%.0f%%). A maintenance pass runs on "
+                        "this event now, not at the daily pass."
+                        % (threshold["total_bytes"] / 1048576.0,
+                           threshold["free_bytes"] / 1048576.0,
+                           100 * threshold["free_fraction"]),
+                        "records.db_threshold",
+                        payload=threshold, now=now)
+                except Exception:
+                    pass
             due = None
             if daily and time.monotonic() < deadline:
                 # No ANALYZE behind the watcher: it is the one
                 # long write in the daily pass. The window's own
                 # pass asks for it, in its quiet thread.
-                due = self.run_due(now, analyze=analyze)
+                due = self.run_due(now, analyze=analyze,
+                                   force_event=threshold)
+                if threshold is not None and due.get("ran"):
+                    try:
+                        self.farm.set_setting(
+                            "records_db_threshold_watermark",
+                            repr(float(threshold["total_bytes"])))
+                    except Exception:
+                        pass
             # The HISTORY/RECORDS crew's own learning pass lives
             # here, on the keeper's cadence -- never inside a
             # pick, never at a trade finish (architecture
@@ -1973,7 +2302,7 @@ class RecordsKeeper:
                 history_cycle(self.farm, now)
             except Exception:
                 pass
-            dream = saved = maintenance = None
+            dream = saved = maintenance = datapacks = None
             if time.monotonic() < deadline:
                 try:
                     from .dreaming import run_dreaming_if_due
@@ -1989,6 +2318,10 @@ class RecordsKeeper:
                     maintenance = self.maintenance(now)
                 except Exception:
                     pass
+                try:
+                    datapacks = self.verify_data_packs_due(now)
+                except Exception:
+                    datapacks = None
             swarm = getattr(self.farm, "swarm", None)
             if swarm is not None:
                 try:
@@ -2013,6 +2346,7 @@ class RecordsKeeper:
                     "trades": trades, "daily_report": report,
                     "daily": due, "dreaming": dream,
                     "saved_daily": saved, "maintenance": maintenance,
+                    "data_packs": datapacks,
                     "seconds": time.monotonic() - started,
                     "text": trades["text"] + (
                         " " + due["text"] if due else
@@ -2021,6 +2355,220 @@ class RecordsKeeper:
         finally:
             unlock_handle(handle)
             handle.close()
+
+    # -- the data-verification worker ------------------------------------
+    def verify_data_packs_due(self, now=None):
+        """Daily due-check for the data-verification worker: the
+        records pass is the trigger; the day is the cadence (the
+        packs change on builds, not on minutes)."""
+        now = time.time() if now is None else now
+        try:
+            last = float(self.farm.get_setting(
+                "records_datapack_verify_last", "") or 0)
+        except (TypeError, ValueError):
+            last = 0.0
+        if last and now - last < 86400:
+            return {"ran": False, "ts": now,
+                    "next_due": last + 86400,
+                    "text": "Data packs were verified %.0fh ago."
+                            % ((now - last) / 3600.0)}
+        out = self.verify_data_packs(now)
+        try:
+            self.farm.set_setting("records_datapack_verify_last",
+                                  repr(float(now)))
+        except Exception:
+            pass
+        return out
+
+    def verify_data_packs(self, now=None):
+        """The data-verification worker (Joshua's rule: things
+        that require reports get a worker). On the records pass
+        the crew re-verifies the program's data-pack claims
+        against the source files on disk, read-only against
+        every source:
+
+        * each bundled packet file's cell count and sample total
+          against the rows the farm actually imported under that
+          file's own version label;
+        * the Polymarket row-level record's presence and row
+          count against its build record (the meta file the
+          build wrote beside the parquet);
+        * every coin-history file the download manifest lists,
+          present on disk at its recorded size.
+
+        A claim whose source is not on this machine is not
+        checked -- nothing is claimed for data that is not here.
+        Any mismatch raises a records_failure alert on the
+        events spine at the moment it is found, and the verdict
+        is written to the records audit either way."""
+        now = time.time() if now is None else now
+        issues = []
+        checked = {}
+        # -- packet files vs the imported tables ----------------
+        from . import packets as _packets
+        try:
+            # The import is the program's own first act on any
+            # farm that runs lanes; a farm whose records pass
+            # runs first must not false-alert "nothing imported"
+            # for files it simply has not imported yet. Ensuring
+            # the import here makes the check what it claims to
+            # be: the imported tables against the files on disk.
+            _packets.ensure_packets(self.farm)
+        except Exception:
+            pass
+        farm_rows = {}
+        try:
+            for r in self._rows(
+                    "SELECT version, COUNT(*) AS cells, "
+                    "COALESCE(SUM(n),0) AS samples FROM base_rates "
+                    "GROUP BY version"):
+                farm_rows[r["version"]] = r
+        except Exception:
+            farm_rows = {}
+        for path in (_packets._DATA_PATH, _packets._data_path_v2()):
+            name = os.path.basename(path)
+            if not os.path.exists(path):
+                continue
+            try:
+                with open(path, encoding="utf-8") as fh:
+                    payload = json.load(fh)
+            except Exception as e:
+                issues.append("Packet file %s cannot be read "
+                              "(%s: %s)." % (name, type(e).__name__, e))
+                continue
+            version = payload.get("version")
+            cells = payload.get("base_rates") or []
+            want_cells = len(cells)
+            want_samples = sum(int(c.get("n") or 0) for c in cells)
+            checked[str(version)] = {"cells": want_cells,
+                                     "samples": want_samples}
+            row = farm_rows.get(version)
+            if row is None:
+                issues.append(
+                    "Packet file %s (%s) is on disk but nothing "
+                    "was imported under its version."
+                    % (name, version))
+            elif int(row["cells"]) != want_cells or \
+                    int(row["samples"]) != want_samples:
+                issues.append(
+                    "Packet file %s (%s) claims %d cells and %d "
+                    "samples; the farm holds %d cells and %d "
+                    "samples under that version."
+                    % (name, version, want_cells, want_samples,
+                       int(row["cells"]), int(row["samples"])))
+        # -- the row-level record vs its build record -----------
+        from . import packet_learning as _pl
+        parquet = _pl._rowlevel_path(self.farm)
+        meta_dirs = []
+        if parquet:
+            meta_dirs.append(os.path.dirname(parquet))
+        meta_dirs.append(str(self.data_dir))
+        seen_meta = set()
+        for folder in meta_dirs:
+            meta_path = os.path.join(
+                folder, "polymarket_rowlevel_meta.json")
+            if meta_path in seen_meta or not os.path.exists(meta_path):
+                continue
+            seen_meta.add(meta_path)
+            try:
+                with open(meta_path, encoding="utf-8") as fh:
+                    meta = json.load(fh)
+                expected = int(meta["rows_out"])
+            except Exception:
+                continue
+            local = os.path.join(folder,
+                                 "polymarket_rowlevel.parquet")
+            if not os.path.exists(local):
+                issues.append(
+                    "The row-level build record is in %s but the "
+                    "parquet it describes is not there." % folder)
+                continue
+            actual = None
+            try:
+                import pyarrow.parquet as _pq
+                actual = _pq.ParquetFile(local).metadata.num_rows
+            except Exception:
+                actual = None
+            if actual is None:
+                checked["rowlevel"] = {
+                    "rows": expected, "counted": False}
+            elif int(actual) != expected:
+                issues.append(
+                    "The row-level build record claims %d rows; "
+                    "the parquet holds %d."
+                    % (expected, int(actual)))
+            else:
+                checked["rowlevel"] = {"rows": expected,
+                                        "counted": True}
+        # -- coin history vs its download manifest --------------
+        manifest_candidates = []
+        if parquet:
+            manifest_candidates.append(os.path.join(
+                os.path.dirname(os.path.dirname(parquet)),
+                "coins-history", "download_manifest.json"))
+        manifest_candidates.append(os.path.join(
+            os.path.dirname(os.path.dirname(os.path.dirname(
+                os.path.abspath(__file__)))),
+            "agent-farm", "phase2-data", "coins-history",
+            "download_manifest.json"))
+        for manifest_path in manifest_candidates:
+            if not os.path.exists(manifest_path):
+                continue
+            try:
+                with open(manifest_path, encoding="utf-8") as fh:
+                    manifest = json.load(fh)
+            except Exception:
+                continue
+            base = os.path.dirname(manifest_path)
+            missing = wrong_size = 0
+            for key, entry in manifest.items():
+                symbol, month = key.split("/")
+                fpath = os.path.join(
+                    base, symbol,
+                    "%s-1h-%s.zip" % (symbol, month))
+                if not os.path.exists(fpath):
+                    missing += 1
+                elif entry.get("size") is not None and \
+                        os.path.getsize(fpath) != int(entry["size"]):
+                    wrong_size += 1
+            checked["coins"] = {"entries": len(manifest),
+                                "missing": missing,
+                                "wrong_size": wrong_size}
+            if missing:
+                issues.append(
+                    "The coins manifest lists %d history files "
+                    "that are not on disk." % missing)
+            if wrong_size:
+                issues.append(
+                    "%d coin history files differ from the size "
+                    "their manifest records." % wrong_size)
+            break
+        if issues:
+            try:
+                from . import events
+                events.emit_alert(
+                    self.farm, events.RECORDS_FAILURE,
+                    "Data-pack verification found %d mismatch(es): "
+                    "%s" % (len(issues), "; ".join(issues[:3])),
+                    "records.verify_data_packs",
+                    payload={"issues": issues[:10],
+                             "count": len(issues)}, now=now)
+            except Exception:
+                pass
+        try:
+            self._audit("data_pack_verify", now,
+                        detail={"ok": not issues, "issues": issues,
+                                "checked": checked})
+            self.db.commit()
+        except Exception:
+            pass
+        return {"ran": True, "ok": not issues, "issues": issues,
+                "checked": checked, "ts": now,
+                "text": ("Data packs verified against their sources."
+                         if not issues else
+                         "Data-pack verification found %d "
+                         "mismatch(es); the alert is on the record."
+                         % len(issues))}
 
     # -- data health, search, retention ----------------------------------
     def observe_heartbeats(self, now=None):
@@ -2216,52 +2764,1197 @@ class RecordsKeeper:
                 "text": "%d result%s for %s."
                         % (len(items), "" if len(items) == 1 else "s", q)}
 
-    def maintenance(self, now=None):
-        """Retention/archive/compact/backup pruning, ONLY as you
-        set it.  Nothing preselected: unset settings change nothing
-        and say so.  Settings: records_retention_days,
-        records_retention_remove (1), records_backup_keep,
-        records_compact (1)."""
+    # -- storage slices: archive, rollup, vacuum, verify -----------------
+    def _rows_iter(self, sql, args=(), chunk=1000):
+        """Stream result dicts in small fetches, so a slice never
+        holds a whole fat table in memory."""
+        cur = self.db.execute(sql, args)
+        cols = [d[0] for d in cur.description or ()]
+        while True:
+            part = cur.fetchmany(chunk)
+            if not part:
+                return
+            for r in part:
+                yield dict(zip(cols, tuple(r)))
+
+    def _hashes(self, table, rows):
+        return [record_hash(table, {k: v for k, v in r.items()
+                                    if k not in ("id", "_rid")})
+                for r in rows]
+
+    def _archive_db_slice(self, table, rows, now, cutoff):
+        """The archive() pattern, bounded: the slice's rows land in
+        their own database beside the record, with the same
+        manifest, and every row is re-read and re-hashed before
+        anything is removed. Returns the archive path."""
+        folder = self.data_dir / "records-archive"
+        folder.mkdir(parents=True, exist_ok=True)
+        path = folder / ("agent-farm-records-%s-%s-%s.db" % (
+            local_datetime(now).strftime("%Y%m%d-%H%M%S"), table,
+            uuid.uuid4().hex[:8]))
+        hashes = self._hashes(table, rows)
+        saved = sqlite3.connect(str(path))
+        try:
+            saved.execute(
+                "CREATE TABLE records_archive_manifest("
+                "table_name TEXT, record_id INTEGER, record_hash TEXT, "
+                "before_ts REAL, archived REAL)")
+            sql = self._one(
+                "SELECT sql FROM sqlite_master WHERE type='table' "
+                "AND name=?", (table,))["sql"]
+            saved.execute(sql)
+            cols = [c for c in rows[0] if c != "_rid"]
+            saved.executemany(
+                "INSERT INTO %s(%s) VALUES(%s)"
+                % (_quote(table), ", ".join(map(_quote, cols)),
+                   ", ".join("?" * len(cols))),
+                [[r[c] for c in cols] for r in rows])
+            saved.executemany(
+                "INSERT INTO records_archive_manifest VALUES(?,?,?,?,?)",
+                [(table, r["_rid"], h, cutoff, now)
+                 for r, h in zip(rows, hashes)])
+            saved.commit()
+            saved.row_factory = sqlite3.Row
+            back = [dict(r) for r in saved.execute(
+                "SELECT * FROM %s" % _quote(table))]
+            if len(back) != len(rows) or sorted(
+                    self._hashes(table, back)) != sorted(hashes):
+                raise RuntimeError(
+                    "The archive copy of %s did not verify, so "
+                    "nothing was removed from the main record." % table)
+        finally:
+            saved.close()
+        try:
+            path.chmod(0o600)
+        except OSError:
+            pass
+        return path
+
+    def _archive_gz_slice(self, table, rows, now, kind):
+        """The same verified move for operational exhaust, as a
+        compressed line file: every row is re-read from the file
+        and re-hashed before anything is removed. The ledger row
+        carries the SHA-256 of the exact decompressed bytes.
+        Returns (path, sha256, hashes)."""
+        import gzip
+        folder = self.data_dir / "records-archive"
+        folder.mkdir(parents=True, exist_ok=True)
+        path = folder / ("agent-farm-%s-%s-%s.jsonl.gz" % (
+            kind, local_datetime(now).strftime("%Y%m%d-%H%M%S"),
+            uuid.uuid4().hex[:8]))
+        hashes = self._hashes(table, rows)
+        body = "".join(
+            json.dumps(_jsonable({k: v for k, v in r.items()
+                                  if k != "_rid"}),
+                       sort_keys=True, default=str) + "\n"
+            for r in rows).encode()
+        digest = hashlib.sha256(body).hexdigest()
+        with open(path, "wb") as raw:
+            with gzip.GzipFile(filename="", mode="wb", fileobj=raw,
+                               mtime=0) as gz:
+                gz.write(body)
+        with gzip.open(path, "rb") as gz:
+            back_body = gz.read()
+        if hashlib.sha256(back_body).hexdigest() != digest:
+            raise RuntimeError(
+                "The archive copy of %s did not verify, so nothing "
+                "was removed from the main record." % table)
+        back = [json.loads(line) for line in
+                back_body.decode().splitlines() if line.strip()]
+        if len(back) != len(rows) or sorted(
+                self._hashes(table, back)) != sorted(hashes):
+            raise RuntimeError(
+                "The archive copy of %s did not verify, so nothing "
+                "was removed from the main record." % table)
+        try:
+            path.chmod(0o600)
+        except OSError:
+            pass
+        return path, digest, hashes
+
+    def _delete_verified(self, table, rows, hashes):
+        """Remove exactly the archived rows, re-hashing each one
+        inside the transaction: a row that changed after its copy
+        was made is left for the next pass. Returns the rows that
+        actually left."""
+        gone = []
+        self.db.execute("BEGIN IMMEDIATE")
+        try:
+            cols = self._columns(table)
+            for r, h in zip(rows, hashes):
+                cur = [dict(zip(cols, tuple(x))) for x in self.db.execute(
+                    "SELECT %s FROM %s WHERE rowid=?" % (
+                        ", ".join(map(_quote, cols)), _quote(table)),
+                    (r["_rid"],))]
+                if not cur or record_hash(
+                        table, {k: v for k, v in cur[0].items()
+                                if k != "id"}) != h:
+                    continue
+                self.db.execute("DELETE FROM %s WHERE rowid=?"
+                                % _quote(table), (r["_rid"],))
+                gone.append(r)
+            self.db.commit()
+        except Exception:
+            self.db.rollback()
+            raise
+        return gone
+
+    def _ledger(self, now, table, kind, path, rows, digest, detail):
+        self.db.execute(
+            "INSERT INTO records_archive_ledger(ts,table_name,kind,"
+            "archive_path,rows,sha256,detail) VALUES(?,?,?,?,?,?,?)",
+            (now, table, kind, str(path), rows, digest,
+             json.dumps(detail or {}, default=str)))
+        self._audit("storage_archive", now, table=table,
+                    backup_path=None,
+                    detail={"kind": kind, "archive": str(path),
+                            "rows": rows, "sha256": digest,
+                            **(detail or {})})
+        self.db.commit()
+
+    def _rollup_counts(self, table, gone):
+        """Per-day archived row counts, so a reader counting
+        history before a time gets the same total it got before
+        the rows moved (see archived_rows_before)."""
+        days = {}
+        for r in gone:
+            if r.get("ts") is None:
+                continue
+            d = _day_start(float(r["ts"]))
+            days[d] = days.get(d, 0) + 1
+        for d, n in days.items():
+            self.db.execute(
+                "INSERT INTO records_rollup_counts(table_name,"
+                "day_start,rows) VALUES(?,?,?) ON CONFLICT(table_name,"
+                "day_start) DO UPDATE SET rows=rows+excluded.rows",
+                (table, d, n))
+
+    def _note_horizon(self, table, cutoff, now):
+        row = self.db.execute(
+            "SELECT value FROM records_params WHERE param=?",
+            ("archive_horizon:" + table,)).fetchone()
+        if row is None or float(row[0]) < cutoff:
+            self._set_param(
+                "archive_horizon:" + table, repr(float(cutoff)),
+                "The oldest saved time still held live in %s; "
+                "everything older is in a verified archive and "
+                "counted by records_rollup_counts." % table, now)
+
+    def _rollup_arb(self, gone, now):
+        """The price-gap readers use whole-history aggregates of
+        arb_scans -- totals, the coin/Kalshi split, the best net
+        ever seen, and the newest scan's reason -- so the slice
+        carries exactly those forward as the rows leave."""
+        classes = {}
+        for r in gone:
+            cls = "coin" if str(r.get("product") or "").endswith(
+                "-USD") else "kalshi"
+            d = classes.setdefault(cls, {"n": 0, "net": None,
+                                         "ts": None})
+            d["n"] += 1
+            if r.get("net") is not None and (d["net"] is None
+                                             or r["net"] > d["net"]):
+                d["net"] = float(r["net"])
+            if r.get("ts") is not None and (d["ts"] is None
+                                            or r["ts"] > d["ts"]):
+                d["ts"] = float(r["ts"])
+        for cls, d in classes.items():
+            old = self._one(
+                "SELECT rows, max_net, max_ts FROM arb_rollup "
+                "WHERE class=?", (cls,)) or {}
+            net = d["net"] if old.get("max_net") is None else (
+                old["max_net"] if d["net"] is None else
+                max(float(old["max_net"]), d["net"]))
+            ts = d["ts"] if old.get("max_ts") is None else (
+                old["max_ts"] if d["ts"] is None else
+                max(float(old["max_ts"]), d["ts"]))
+            self.db.execute(
+                "INSERT INTO arb_rollup(class,rows,max_net,max_ts) "
+                "VALUES(?,?,?,?) ON CONFLICT(class) DO UPDATE SET "
+                "rows=rows+excluded.rows, max_net=excluded.max_net, "
+                "max_ts=excluded.max_ts",
+                (cls, d["n"], net, ts))
+        # The gaps display's "latest" is the last-saved scan
+        # (highest row id), so the rollup tracks that row, not
+        # the highest saved time.
+        newest = max(gone, key=lambda r: r.get("_rid") or 0)
+        if newest.get("ts") is not None:
+            key = "archived_latest:arb_scans"
+            row = self.db.execute(
+                "SELECT value FROM records_params WHERE param=?",
+                (key,)).fetchone()
+            old = None
+            if row:
+                try:
+                    old = json.loads(row[0])
+                except Exception:
+                    old = None
+            if not old or (newest.get("_rid") or 0) >= int(
+                    old.get("rid") or 0):
+                self._set_param(
+                    key, json.dumps({"ts": float(newest["ts"]),
+                                     "rid": newest.get("_rid"),
+                                     "reason": newest.get("reason")}),
+                    "The last-saved price-gap scan archived so "
+                    "far; the gaps display takes the later of "
+                    "this and the live table's last-saved scan.",
+                    now)
+
+    def _note_archived_ts(self, table, gone, now):
+        """Record the distinct saved times and the newest saved
+        time among rows that just left ``table``, so a reader
+        counting distinct check times (or asking for the latest)
+        gets the same answer it got before the rows moved."""
+        seen = {float(r["ts"]) for r in gone
+                if r.get("ts") is not None}
+        if not seen:
+            return
+        self.db.executemany(
+            "INSERT OR IGNORE INTO records_archive_ts(table_name,"
+            "ts) VALUES(?,?)", [(table, t) for t in sorted(seen)])
+        key = "archived_max_ts:" + table
+        row = self.db.execute(
+            "SELECT value FROM records_params WHERE param=?",
+            (key,)).fetchone()
+        newest = max(seen)
+        if row is None or float(row[0]) < newest:
+            self._set_param(
+                key, repr(float(newest)),
+                "The newest saved time archived out of %s so far; "
+                "readers take the later of this and the live "
+                "table's newest time." % table, now)
+
+    def _slice_snapshots(self, now):
+        """One snapshot/scan/book table per pass: rows older than
+        the crew's window move to a verified archive database.
+        Downloaded history (source='historical') never moves."""
+        budget = self._param_int("slice_row_budget")
+        cutoff = _day_start(now - self._param_float(
+            "snapshot_live_days") * 86400)
+        have = self._tables()
+        start = int(self.farm.get_setting(
+            "records_slice_snapshot_idx", "0") or 0)
+        tables = [t for t in SNAPSHOT_ARCHIVE_TABLES if t in have
+                  and "ts" in self._columns(t)]
+        for step in range(len(tables)):
+            table = tables[(start + step) % len(tables)]
+            where, args = "ts<?", (cutoff,)
+            if table == "kalshi_snapshots" and "source" in \
+                    self._columns(table):
+                where += " AND COALESCE(source,'live')<>'historical'"
+            rows = list(self._rows_iter(
+                "SELECT rowid AS _rid, * FROM %s WHERE %s "
+                "ORDER BY ts LIMIT ?" % (_quote(table), where),
+                args + (budget,)))
+            if not rows:
+                continue
+            self.farm.set_setting("records_slice_snapshot_idx",
+                                  str((start + step + 1) % len(tables)))
+            path = self._archive_db_slice(table, rows, now, cutoff)
+            gone = self._delete_verified(
+                table, rows, self._hashes(table, rows))
+            self._rollup_counts(table, gone)
+            self._note_archived_ts(table, gone, now)
+            if table == "arb_scans" and gone:
+                self._rollup_arb(gone, now)
+            self._note_horizon(table, cutoff, now)
+            self._ledger(now, table, "snapshot-db", path, len(gone),
+                         None, {"cutoff": cutoff})
+            self.db.commit()
+            return {table: len(gone)}
+        return {}
+
+    def _slice_ledger(self, now):
+        """The provider request ledger: pacing and freshness read
+        the last two hours; older rows roll up to per-day counts
+        and archive compressed."""
+        table = "provider_request_ledger"
+        if table not in self._tables():
+            return {}
+        budget = self._param_int("slice_row_budget")
+        cutoff = now - self._param_float("ledger_live_hours") * 3600
+        rows = list(self._rows_iter(
+            "SELECT rowid AS _rid, * FROM %s WHERE ts<? ORDER BY ts "
+            "LIMIT ?" % _quote(table), (cutoff, budget)))
+        if not rows:
+            return {}
+        path, digest, hashes = self._archive_gz_slice(
+            table, rows, now, "ledger")
+        gone = self._delete_verified(table, rows, hashes)
+        groups = {}
+        for r in gone:
+            key = (_day_start(float(r["ts"])), r.get("host") or "",
+                   r.get("lane") or "", r.get("outcome") or "")
+            groups[key] = groups.get(key, 0) + 1
+        for (d, host, lane, outcome), n in groups.items():
+            self.db.execute(
+                "INSERT INTO provider_request_rollup(day_start,host,"
+                "lane,outcome,n) VALUES(?,?,?,?,?) ON CONFLICT("
+                "day_start,host,lane,outcome) DO UPDATE SET "
+                "n=n+excluded.n", (d, host, lane, outcome, n))
+        self._ledger(now, table, "jsonl.gz", path, len(gone), digest,
+                     {"cutoff": cutoff})
+        self.db.commit()
+        return {table: len(gone)}
+
+    def _slice_decisions(self, now):
+        """Picker decisions, pick-team checks and coordinator
+        records: no reader past the latest, so past the window
+        they roll up to per-day counts and archive compressed.
+        The latest distribution per platform and role, and the
+        latest compilation, are never in a slice."""
+        budget = self._param_int("slice_row_budget")
+        cutoff = _day_start(now - self._param_float(
+            "decision_live_days") * 86400)
+        have = self._tables()
+        start = int(self.farm.get_setting(
+            "records_slice_decision_idx", "0") or 0)
+        tables = [t for t in DECISION_TABLES if t in have
+                  and "ts" in self._columns(t)]
+        for step in range(len(tables)):
+            table = tables[(start + step) % len(tables)]
+            guard = ""
+            if table == "coord_distributions":
+                guard = (" AND rowid NOT IN (SELECT MAX(rowid) FROM "
+                         "coord_distributions GROUP BY platform, "
+                         "target_role)")
+            elif table == "coord_compilations":
+                guard = (" AND rowid<>(SELECT MAX(rowid) FROM "
+                         "coord_compilations)")
+            rows = list(self._rows_iter(
+                "SELECT rowid AS _rid, * FROM %s WHERE ts<?%s "
+                "ORDER BY ts LIMIT ?" % (_quote(table), guard),
+                (cutoff, budget)))
+            if not rows:
+                continue
+            self.farm.set_setting("records_slice_decision_idx",
+                                  str((start + step + 1) % len(tables)))
+            path, digest, hashes = self._archive_gz_slice(
+                table, rows, now, "decisions")
+            gone = self._delete_verified(table, rows, hashes)
+            if table in ("picker_decisions", "pick_team_checks"):
+                groups = {}
+                for r in gone:
+                    key = (_day_start(float(r["ts"])), table,
+                           r.get("platform") or "",
+                           r.get("decision") or "")
+                    groups[key] = groups.get(key, 0) + 1
+                for (d, t, platform, decision), n in groups.items():
+                    self.db.execute(
+                        "INSERT INTO decisions_rollup(day_start,"
+                        "table_name,platform,decision,n) VALUES"
+                        "(?,?,?,?,?) ON CONFLICT(day_start,table_name,"
+                        "platform,decision) DO UPDATE SET "
+                        "n=n+excluded.n", (d, t, platform, decision, n))
+            else:
+                days = {}
+                for r in gone:
+                    d = _day_start(float(r["ts"]))
+                    days[d] = days.get(d, 0) + 1
+                for d, n in days.items():
+                    self.db.execute(
+                        "INSERT INTO coord_rollup(day_start,table_name,"
+                        "n) VALUES(?,?,?) ON CONFLICT(day_start,"
+                        "table_name) DO UPDATE SET n=n+excluded.n",
+                        (d, table, n))
+            self._ledger(now, table, "jsonl.gz", path, len(gone),
+                         digest, {"cutoff": cutoff})
+            self.db.commit()
+            return {table: len(gone)}
+        return {}
+
+    def _slice_candidates(self, now):
+        """Polymarket candidate history, reduced in place: the
+        edge analyst reads the latest judgement per market per
+        analyst day (ts // 86400, its own bucketing) and nothing
+        else, so superseded judgements inside a closed day are
+        archived and the day's latest stays. The display totals
+        (rows, markets, checks, refusals by reason) are carried
+        in candidate rollups, so they read the same after."""
+        table = "polymarket_candidate_history"
+        if table not in self._tables():
+            return {}
+        budget = self._param_int("slice_row_budget")
+        cutoff = _day_start(now - self._param_float(
+            "candidate_reduce_days") * 86400)
+        rows = list(self._rows_iter(
+            "SELECT rowid AS _rid, * FROM %s h WHERE h.ts<? AND "
+            "EXISTS (SELECT 1 FROM %s n WHERE n.market_id=h.market_id "
+            "AND CAST(n.ts/86400 AS INTEGER)=CAST(h.ts/86400 AS "
+            "INTEGER) AND (n.ts>h.ts OR (n.ts=h.ts AND "
+            "n.rowid>h.rowid))) ORDER BY h.ts LIMIT ?"
+            % (_quote(table), _quote(table)), (cutoff, budget)))
+        if not rows:
+            return {}
+        path, digest, hashes = self._archive_gz_slice(
+            table, rows, now, "candidates")
+        gone = self._delete_verified(table, rows, hashes)
+        for r in gone:
+            refused = 1 if r.get("verdict") == "refused" else 0
+            self.db.execute(
+                "INSERT INTO candidate_rollup(market_id,rows_archived,"
+                "refused_archived) VALUES(?,?,?) ON CONFLICT(market_id) "
+                "DO UPDATE SET rows_archived=rows_archived+excluded."
+                "rows_archived, refused_archived=refused_archived+"
+                "excluded.refused_archived",
+                (r.get("market_id") or "", 1, refused))
+            self.db.execute(
+                "INSERT OR IGNORE INTO candidate_archive_ts(ts) "
+                "VALUES(?)", (float(r["ts"]),))
+            if refused:
+                self.db.execute(
+                    "INSERT INTO candidate_rollup_reason(reason,n,"
+                    "max_ts) VALUES(?,?,?) ON CONFLICT(reason) DO "
+                    "UPDATE SET n=n+excluded.n, max_ts=MAX(max_ts,"
+                    "excluded.max_ts)",
+                    (r.get("reason") or "", 1, float(r["ts"])))
+        self._ledger(now, table, "jsonl.gz", path, len(gone), digest,
+                     {"cutoff": cutoff})
+        self.db.commit()
+        return {table: len(gone)}
+
+    def _slice_swarm(self, now):
+        """Swarm and hive work logs: readers use the newest jobs
+        per lead and the last few hundred finished workers per
+        lead and role. Older finished jobs archive with their
+        workers; unfinished work never moves."""
+        have = self._tables()
+        budget = self._param_int("slice_row_budget")
+        keep_jobs = self._param_int("swarm_keep_jobs")
+        keep_workers = self._param_int("swarm_keep_workers")
+        moved = {}
+
+        def rollup(table, rows, kind_of):
+            groups = {}
+            for r in rows:
+                stamp = r.get("finished") or r.get("created") \
+                    or r.get("started") or now
+                key = (_day_start(float(stamp)), table,
+                       r.get("lead") or "", kind_of(r),
+                       r.get("status") or r.get("state") or "")
+                groups[key] = groups.get(key, 0) + 1
+            for (d, t, lead, kind, status), n in groups.items():
+                self.db.execute(
+                    "INSERT INTO swarm_rollup(day_start,table_name,"
+                    "lead,kind,status,n) VALUES(?,?,?,?,?,?) "
+                    "ON CONFLICT(day_start,table_name,lead,kind,"
+                    "status) DO UPDATE SET n=n+excluded.n",
+                    (d, t, lead, kind, status, n))
+
+        def move(table, rows, kind):
+            """Archive + delete one bounded batch; returns the rows
+            that actually left."""
+            if not rows or budget_left[0] <= 0:
+                return []
+            rows = rows[:budget_left[0]]
+            path, digest, hashes = self._archive_gz_slice(
+                table, rows, now, kind)
+            gone = self._delete_verified(table, rows, hashes)
+            budget_left[0] -= len(gone)
+            if gone:
+                rollup(table, gone, lambda r: r.get("kind")
+                       or r.get("job") or "")
+                self._ledger(now, table, "jsonl.gz", path, len(gone),
+                             digest, {})
+                self.db.commit()
+                moved[table] = moved.get(table, 0) + len(gone)
+            return gone
+
+        budget_left = [budget]
+        if "swarm_jobs" in have:
+            marks = ",".join("?" * len(SWARM_TERMINAL))
+            victims = []
+            for lead in [r[0] for r in self.db.execute(
+                    "SELECT DISTINCT lead FROM swarm_jobs")]:
+                edge = self.db.execute(
+                    "SELECT id FROM swarm_jobs WHERE lead IS ? AND "
+                    "status IN (%s) ORDER BY id DESC LIMIT 1 "
+                    "OFFSET ?" % marks,
+                    (lead, *SWARM_TERMINAL, keep_jobs - 1)).fetchone()
+                if not edge:
+                    continue        # this lead has <= keep finished
+                victims += list(self._rows_iter(
+                    "SELECT rowid AS _rid, * FROM swarm_jobs WHERE "
+                    "lead IS ? AND status IN (%s) AND id<? ORDER BY "
+                    "id LIMIT ?" % marks,
+                    (lead, *SWARM_TERMINAL, edge[0],
+                     max(0, budget_left[0] - len(victims)))))
+                if len(victims) >= budget_left[0]:
+                    break
+            kinds = {r["id"]: r.get("kind") or "" for r in victims}
+            gone_jobs = move("swarm_jobs", victims, "swarm-jobs")
+            if gone_jobs and "swarm_workers" in have:
+                ids = [r["id"] for r in gone_jobs]
+                workers = list(self._rows_iter(
+                    "SELECT rowid AS _rid, * FROM swarm_workers "
+                    "WHERE job_id IN (%s) ORDER BY id"
+                    % ",".join("?" * len(ids)), tuple(ids)))
+                for w in workers:
+                    w["kind"] = kinds.get(w.get("job_id"), "")
+                move("swarm_workers", workers, "swarm-workers")
+        if "swarm_workers" in have and budget_left[0] > 0:
+            marks = ",".join("?" * len(SWARM_TERMINAL))
+            rows = list(self._rows_iter(
+                "SELECT rowid AS _rid, id, lead, role FROM "
+                "swarm_workers WHERE status IN (%s) ORDER BY id DESC"
+                % marks, tuple(SWARM_TERMINAL)))
+            seen, extra = {}, []
+            for r in rows:
+                key = (r.get("lead"), r.get("role"))
+                seen[key] = seen.get(key, 0) + 1
+                if seen[key] > keep_workers:
+                    extra.append(r["id"])
+            if extra:
+                full = list(self._rows_iter(
+                    "SELECT rowid AS _rid, * FROM swarm_workers "
+                    "WHERE id IN (%s) ORDER BY id"
+                    % ",".join("?" * len(extra)), tuple(extra)))
+                move("swarm_workers", full, "swarm-workers")
+        if "hive_jobs" in have and budget_left[0] > 0:
+            victims = []
+            for lead in [r[0] for r in self.db.execute(
+                    "SELECT DISTINCT lead FROM hive_jobs")]:
+                edge = self.db.execute(
+                    "SELECT id FROM hive_jobs WHERE lead IS ? AND "
+                    "finished IS NOT NULL ORDER BY id DESC LIMIT 1 "
+                    "OFFSET ?", (lead, keep_jobs - 1)).fetchone()
+                if not edge:
+                    continue
+                victims += list(self._rows_iter(
+                    "SELECT rowid AS _rid, * FROM hive_jobs WHERE "
+                    "lead IS ? AND finished IS NOT NULL AND id<? "
+                    "ORDER BY id LIMIT ?",
+                    (lead, edge[0],
+                     max(0, budget_left[0] - len(victims)))))
+                if len(victims) >= budget_left[0]:
+                    break
+            move("hive_jobs", victims, "hive-jobs")
+        if "hive_workers" in have and budget_left[0] > 0:
+            orphans = list(self._rows_iter(
+                "SELECT rowid AS _rid, * FROM hive_workers WHERE "
+                "job_id NOT IN (SELECT id FROM hive_jobs) ORDER BY id"))
+            move("hive_workers", orphans, "hive-workers")
+        return moved
+
+    def _slice_cache(self, now):
+        """Expired provider cache rows: their own reader never
+        serves them again (it returns None at expiry), and the
+        writer's own housekeeping deletes them a day past expiry.
+        The slice applies that same rule on the crew's cadence,
+        counted, with no archive -- a cache entry is reproducible
+        by refetching, and the request itself is in the ledger."""
+        if "provider_cache" not in self._tables():
+            return {}
+        budget = self._param_int("slice_row_budget")
+        rows = [r[0] for r in self.db.execute(
+            "SELECT cache_key FROM provider_cache WHERE "
+            "expires_ts<? ORDER BY expires_ts LIMIT ?",
+            (now - 86400, budget))]
+        if not rows:
+            return {}
+        self.db.execute("BEGIN IMMEDIATE")
+        try:
+            self.db.execute(
+                "DELETE FROM provider_cache WHERE cache_key IN (%s)"
+                % ",".join("?" * len(rows)), tuple(rows))
+            self.db.commit()
+        except Exception:
+            self.db.rollback()
+            raise
+        self._audit("storage_cache_purge", now, table="provider_cache",
+                    detail={"rows": len(rows),
+                            "rule": "expires_ts a day past, the "
+                                    "writer's own housekeeping rule"})
+        self.db.commit()
+        return {"provider_cache": len(rows)}
+
+    # -- verification in rotation -----------------------------------------
+    def _verify_chunk(self, table, state, budget, now):
+        """Read one bounded chunk of one table end to end, in
+        rowid order, hashing every row. Returns (rows_read,
+        finished, error). A read that raises is the corruption
+        signal: the slice stops there and the verdict is written."""
+        upto = int(state.get("upto") or 0) if state else 0
+        digest = hashlib.sha256(bytes.fromhex(
+            state["chunk_checksum"])) if state and \
+            state.get("chunk_checksum") else hashlib.sha256()
+        read = 0
+        try:
+            cur = self.db.execute(
+                "SELECT rowid AS _rid, * FROM %s WHERE rowid>? "
+                "ORDER BY rowid" % _quote(table), (upto,))
+            cols = [d[0] for d in cur.description or ()]
+            while read < budget:
+                part = cur.fetchmany(min(1000, budget - read))
+                if not part:
+                    return read, True, None
+                for raw in part:
+                    row = dict(zip(cols, tuple(raw)))
+                    upto = int(row["_rid"])
+                    digest.update(bytes.fromhex(record_hash(
+                        table, {k: v for k, v in row.items()
+                                if k not in ("id", "_rid")})))
+                    read += 1
+            return read, False, None
+        except sqlite3.Error as e:
+            return read, False, str(e)
+        finally:
+            self._verify_save_chunk(table, upto, read, digest, now)
+
+    def _verify_save_chunk(self, table, upto, added, digest, now):
+        row = self.db.execute(
+            "SELECT chunk_rows FROM records_verify_state WHERE "
+            "table_name=?", (table,)).fetchone()
+        total = (row[0] if row else 0) + added
+        self.db.execute(
+            "INSERT INTO records_verify_state(table_name,upto,"
+            "chunk_rows,chunk_checksum,last_pass_ts) VALUES(?,?,?,?,?) "
+            "ON CONFLICT(table_name) DO UPDATE SET upto=excluded.upto,"
+            "chunk_rows=excluded.chunk_rows,chunk_checksum=excluded."
+            "chunk_checksum,last_pass_ts=excluded.last_pass_ts",
+            (table, upto, total, digest.hexdigest(), now))
+        self.db.commit()
+
+    def _verify_finish(self, table, state, now):
+        """A table's read is complete: reconcile its index counts
+        and foreign keys, check an append-only table for silent
+        content change, and record the verdict."""
+        problems = []
+        rows = int(state.get("chunk_rows") or 0)
+        try:
+            for idx in self._rows(
+                    "SELECT name, sql FROM sqlite_master WHERE "
+                    "type='index' AND tbl_name=?", (table,)):
+                sql = idx.get("sql") or ""
+                if not sql or "WHERE" in sql.upper():
+                    continue        # partial index: counts differ
+                inner = sql[sql.find("(") + 1:sql.rfind(")")]
+                if "(" in inner:
+                    continue        # expression index
+                n = self.db.execute(
+                    "SELECT COUNT(*) FROM %s INDEXED BY %s"
+                    % (_quote(table), _quote(idx["name"]))).fetchone()[0]
+                if n != rows:
+                    problems.append("index %s holds %d entries for "
+                                    "%d rows" % (idx["name"], n, rows))
+            keys = [tuple(r) for r in self.db.execute(
+                "PRAGMA foreign_key_check('%s')"
+                % table.replace("'", "''"))]
+            if keys:
+                problems.append("%d foreign key problems"
+                                % len(keys))
+        except sqlite3.Error as e:
+            problems.append(str(e))
+        checksum = state.get("chunk_checksum")
+        prev = self._one(
+            "SELECT * FROM records_verify_state WHERE table_name=?",
+            (table,))
+        drift = bool(
+            table in APPEND_ONLY_TABLES and prev
+            and prev.get("last_ok") == 1
+            and prev.get("rows") == rows
+            and prev.get("max_rowid") == int(state.get("upto") or 0)
+            and prev.get("checksum") and checksum
+            and prev["checksum"] != checksum)
+        if drift:
+            problems.append("content changed while the row count "
+                            "and last row stood still (append-only "
+                            "table)")
+        ok = not problems
+        self.db.execute(
+            "UPDATE records_verify_state SET last_ok=?, ok_ts=?, "
+            "rows=?, max_rowid=?, checksum=?, detail=? WHERE "
+            "table_name=?",
+            (1 if ok else 0, now, rows, int(state.get("upto") or 0),
+             checksum, "; ".join(problems) if problems else "verified",
+             table))
+        self.db.commit()
+        if not ok:
+            self._event(
+                "records_verify", "corruption_found",
+                "Rotating verification of %s failed: %s. The table "
+                "is flagged in records_verify_state and the daily "
+                "pass will refuse removals until it verifies again."
+                % (table, "; ".join(problems)),
+                payload={"table": table, "problems": problems},
+                now=now)
+        return ok
+
+    def verify_slice(self, now=None, row_budget=None):
+        """One bounded slice of the rotating verification: the
+        next tables in rotation, read in chunks of at most
+        row_budget rows in total, until the whole database has
+        been covered -- then the rotation starts over. Verdicts
+        land in records_verify_state and, on failure, in
+        process_events."""
         now = time.time() if now is None else now
-        get = lambda k: str(self.farm.get_setting(k, "") or "").strip()
-        out = {"ts": now, "archive": None, "pruned_backups": [],
-               "compact": None, "database_bytes": self._database_bytes()}
-        days = get("records_retention_days")
-        if days:
-            out["archive"] = self.archive(
-                older_than_days=float(days),
-                remove=get("records_retention_remove") == "1", now=now)
-        keep = get("records_backup_keep")
-        if keep:
-            folder = self.data_dir / "records-backups"
-            files = sorted(folder.glob("*.db"),
-                           key=lambda p: p.stat().st_mtime) \
-                if folder.exists() else []
-            for path in files[:max(0, len(files) - int(keep))]:
-                path.unlink()
-                out["pruned_backups"].append(str(path))
-            if out["pruned_backups"]:
-                with self.farm.lock:
-                    self._audit("backup_prune", now, detail={
-                        "keep": int(keep),
-                        "pruned": out["pruned_backups"]})
+        budget = int(row_budget) if row_budget else \
+            self._param_int("verify_row_budget")
+        with self.farm.lock:
+            tables = sorted(t for t in self._tables()
+                            if not t.startswith("sqlite_"))
+            if not tables:
+                return {"ok": True, "tables": [], "rotation_done": True}
+            rotation = int(self.farm.get_setting(
+                "records_verify_rotation", "1") or 1)
+            states = {r["table_name"]: r for r in self._rows(
+                "SELECT * FROM records_verify_state")}
+            cursor = int(self.farm.get_setting(
+                "records_verify_cursor", "0") or 0) % len(tables)
+            order = tables[cursor:] + tables[:cursor]
+            spent, done, bad = 0, [], []
+            worked_last = None
+            for table in order:
+                state = states.get(table)
+                if state and state.get("rotation") == rotation \
+                        and state.get("last_ok") is not None \
+                        and not state.get("upto"):
+                    continue            # already done this rotation
+                if spent >= budget and (done or worked_last):
+                    break
+                worked_last = table
+                if not state or state.get("rotation") != rotation:
+                    self.db.execute(
+                        "INSERT INTO records_verify_state(table_name,"
+                        "rotation,upto,chunk_rows,chunk_checksum) "
+                        "VALUES(?,?,0,0,'') ON CONFLICT(table_name) DO "
+                        "UPDATE SET rotation=excluded.rotation,"
+                        "upto=0,chunk_rows=0,chunk_checksum=''",
+                        (table, rotation))
                     self.db.commit()
-        if get("records_compact") == "1":
-            with self.farm.lock:
-                free = self.db.execute("PRAGMA freelist_count").fetchone()[0]
-                pages = self.db.execute("PRAGMA page_count").fetchone()[0]
-            if pages and free / pages > 0.2:
-                out["compact"] = self.compact(now)
-        out["text"] = ("Retention is not set, so nothing was archived, "
-                       "pruned or compacted." if not (days or keep or
-                       get("records_compact")) else
-                       "Records maintenance ran as set: %d backup%s "
-                       "pruned." % (len(out["pruned_backups"]),
-                                    "" if len(out["pruned_backups"]) == 1
-                                    else "s"))
+                    state = self._one(
+                        "SELECT * FROM records_verify_state WHERE "
+                        "table_name=?", (table,))
+                read, finished, error = self._verify_chunk(
+                    table, state, max(1, budget - spent), now)
+                spent += read
+                if error is not None:
+                    self.db.execute(
+                        "UPDATE records_verify_state SET last_ok=0, "
+                        "ok_ts=?, detail=? WHERE table_name=?",
+                        (now, "read failed: %s" % error, table))
+                    self.db.commit()
+                    self._event(
+                        "records_verify", "corruption_found",
+                        "Rotating verification could not read %s: "
+                        "%s. The table is flagged in "
+                        "records_verify_state and the daily pass "
+                        "will refuse removals until it verifies "
+                        "again." % (table, error),
+                        payload={"table": table, "error": error},
+                        now=now)
+                    bad.append(table)
+                    break
+                state = self._one(
+                    "SELECT * FROM records_verify_state WHERE "
+                    "table_name=?", (table,))
+                if finished:
+                    if self._verify_finish(table, state, now):
+                        done.append(table)
+                    else:
+                        bad.append(table)
+                    self.db.execute(
+                        "UPDATE records_verify_state SET upto=0, "
+                        "chunk_rows=0, chunk_checksum='' WHERE "
+                        "table_name=?", (table,))
+                    self.db.commit()
+            states = {r["table_name"]: r for r in self._rows(
+                "SELECT * FROM records_verify_state")}
+            remaining = [t for t in tables
+                         if not (states.get(t) and states[t].get(
+                             "rotation") == rotation and states[t].get(
+                             "last_ok") is not None
+                             and not states[t].get("upto"))]
+            rotation_done = not remaining
+            cursor = (tables.index(worked_last) % len(tables)
+                      if worked_last and not rotation_done else 0)
+            self.farm.set_setting("records_verify_cursor", str(cursor))
+            if rotation_done:
+                self.farm.set_setting("records_verify_rotation",
+                                      str(rotation + 1))
+                self.farm.set_setting("records_verify_rotation_ts",
+                                      repr(now))
+                standing_bad = sorted(
+                    t for t, s in states.items()
+                    if s.get("last_ok") == 0)
+                self._event(
+                    "records_verify", "rotation_complete",
+                    "Rotating verification covered all %d tables. "
+                    "%s" % (len(tables), "Every table verified."
+                            if not standing_bad else
+                            "Problems stand in: %s."
+                            % ", ".join(standing_bad)),
+                    payload={"tables": len(tables), "bad": standing_bad,
+                             "rotation": rotation}, now=now)
+            return {"ok": not bad, "tables": done, "bad": bad,
+                    "rows_read": spent, "rotation": rotation,
+                    "rotation_done": rotation_done}
+
+    def _rotation_integrity(self):
+        """The daily pass's gate on a large record: the rotation's
+        standing verdicts, in the shape _integrity() returns. A
+        table that failed verification keeps the gate closed until
+        it verifies again; a table never yet verified does not
+        close it (the rotation is the check now, and it is
+        recorded), but the coverage is stated in the messages."""
+        states = {r["table_name"]: r for r in self._rows(
+            "SELECT * FROM records_verify_state")}
+        tables = [t for t in self._tables()
+                  if not t.startswith("sqlite_")]
+        bad = [t for t in tables if states.get(t)
+               and states[t].get("last_ok") == 0]
+        verified = sum(1 for t in tables if states.get(t)
+                       and states[t].get("last_ok") == 1)
+        last = self.farm.get_setting("records_verify_rotation_ts", "")
+        messages = (
+            ["rotating verification found problems in: %s"
+             % ", ".join(bad)] if bad else
+            ["rotating verification: %d of %d tables verified, "
+             "last full rotation %s"
+             % (verified, len(tables),
+                _stamp(float(last)) if last else "not yet complete")])
+        return {"ok": not bad, "messages": messages,
+                "foreign_key_problems": []}
+
+    def _page_count(self):
+        return self.db.execute("PRAGMA page_count").fetchone()[0]
+
+    # -- vacuum: slices now, one window operation to enable ----------------
+    def _vacuum_slice(self, now):
+        mode = self.db.execute("PRAGMA auto_vacuum").fetchone()[0]
+        free = self.db.execute("PRAGMA freelist_count").fetchone()[0]
+        out = {"auto_vacuum": mode, "freelist_pages": free,
+               "freed_pages": 0}
+        if mode == 2 and free > 0:
+            # One PRAGMA call releases only the pages already at
+            # the end of the file; when the last page is live it
+            # relocates that one page and stops. So the slice
+            # repeats the call, each time with the pages left in
+            # this pass's budget, until the budget is spent or a
+            # call frees nothing. Every call is a single small
+            # step, and the pass never frees more than its budget.
+            budget = self._param_int("vacuum_page_budget")
+            freed = 0
+            while freed < budget:
+                before = self._page_count()
+                self.db.execute("PRAGMA incremental_vacuum(%d)"
+                                % (budget - freed))
+                moved = before - self._page_count()
+                if moved <= 0:
+                    break
+                freed += moved
+            out["freed_pages"] = freed
+            out["freelist_pages"] = self.db.execute(
+                "PRAGMA freelist_count").fetchone()[0]
         return out
 
+    def enable_incremental_vacuum(self, now=None):
+        """The one maintenance-window operation: switch the file
+        to incremental auto-vacuum. SQLite only changes the mode
+        across a full VACUUM, so this is by name only, after a
+        verified backup and a clean integrity check, exactly like
+        compact(). Nothing calls it automatically."""
+        now = time.time() if now is None else now
+        with self.farm.lock:
+            mode = self.db.execute("PRAGMA auto_vacuum").fetchone()[0]
+            if mode == 2:
+                return {"ok": True, "already": True, "ts": now,
+                        "text": "The record already returns space "
+                                "in slices; nothing to enable."}
+            integrity = self._integrity()
+            if not integrity["ok"]:
+                return {"ok": False, "backup": None, "ts": now,
+                        "integrity": integrity,
+                        "text": "The records database failed its "
+                                "integrity check, so its vacuum "
+                                "mode was not changed."}
+            path = self._make_backup(now, "before-auto-vacuum")
+            before = self._database_bytes()
+            if self.db.in_transaction:
+                self.db.commit()
+            self.db.execute("PRAGMA auto_vacuum=INCREMENTAL")
+            self.db.execute("VACUUM")
+            try:
+                self.db.execute("PRAGMA wal_checkpoint(TRUNCATE)")
+            except sqlite3.Error:
+                pass
+            mode = self.db.execute("PRAGMA auto_vacuum").fetchone()[0]
+            after = self._database_bytes()
+            checked = self._integrity()
+            self._audit("auto_vacuum_enabled", now, backup_path=path,
+                        detail={"bytes_before": before,
+                                "bytes_after": after,
+                                "mode": mode,
+                                "integrity_ok": checked["ok"]})
+            self.db.commit()
+        return {"ok": checked["ok"] and mode == 2,
+                "backup": str(path), "ts": now,
+                "bytes_before": before, "bytes_after": after,
+                "integrity": checked,
+                "text": ("The record now returns space in slices: "
+                         "incremental auto-vacuum is on, after a "
+                         "verified backup, and every record stayed."
+                         if checked["ok"] and mode == 2 else
+                         "The vacuum mode change ran after a "
+                         "verified backup but did not verify; the "
+                         "backup is the safe copy.")}
+
+    def _resize_slice_budget(self, step_seconds, step_rows,
+                               budget_seconds, step_count, now):
+        """Size the next archive slices from this pass's measured
+        cost on this database. The v242 row budget was a prior: on
+        a slow disk one 20,000-row slice can itself run for
+        minutes, so when the measured seconds per row say a slice
+        would overrun its share of the pass budget, the budget is
+        reduced to the rows that fit that share. Measurements too
+        small to time reliably, and slices already inside their
+        share, leave the standing budget alone; this worker only
+        ever shrinks toward the measured fit, and the pass
+        deadline still guards the total. The measurement and the
+        decision are written to records_params with their basis,
+        so the sizing is the crew's own record, not a constant."""
+        archive_names = ("snapshots", "ledger", "decisions",
+                         "candidates", "swarm", "cache")
+        rows = sum(int(step_rows.get(name) or 0)
+                   for name in archive_names)
+        seconds = sum(float(step_seconds.get(name) or 0.0)
+                      for name in archive_names)
+        if rows <= 0 or seconds < 0.25:
+            return None
+        measured_rows = rows
+        measured_seconds = seconds
+        prior_rows = self.db.execute(
+            "SELECT value FROM records_params WHERE param=?",
+            ("storage_measured_rows",)).fetchone()
+        prior_seconds = self.db.execute(
+            "SELECT value FROM records_params WHERE param=?",
+            ("storage_measured_seconds",)).fetchone()
+        if prior_rows is not None and prior_seconds is not None:
+            try:
+                measured_rows += int(float(prior_rows[0]))
+                measured_seconds += float(prior_seconds[0])
+            except (TypeError, ValueError):
+                measured_rows, measured_seconds = rows, seconds
+        seconds_per_row = measured_seconds / measured_rows
+        target = max(1.0, float(budget_seconds)) / max(
+            1, int(step_count) + 1)
+        current = self._param_int("slice_row_budget")
+        fitted = int(target / seconds_per_row) if seconds_per_row > 0 \
+            else current
+        result = {"rows": rows, "seconds": seconds,
+                  "measured_rows": measured_rows,
+                  "measured_seconds": measured_seconds,
+                  "seconds_per_row": seconds_per_row,
+                  "target_slice_seconds": target,
+                  "before": current, "after": current}
+        self._set_param(
+            "storage_measured_rows", str(measured_rows),
+            "Cumulative rows moved by timed storage-pass archive "
+            "slices on this database.", now)
+        self._set_param(
+            "storage_measured_seconds", repr(measured_seconds),
+            "Cumulative measured seconds spent moving those rows "
+            "on this database.", now)
+        if fitted < current:
+            result["after"] = max(1, fitted)
+            self._set_param(
+                "slice_row_budget", str(result["after"]),
+                "Sized from the storage crew's own measured record "
+                "on this database: %d rows in %.3f seconds "
+                "(%.6f seconds per row over %d measured rows); "
+                "one slice is fitted to %.3f seconds, its share of "
+                "the %.1f-second pass budget."
+                % (rows, seconds, seconds_per_row, measured_rows,
+                   target, float(budget_seconds)), now)
+        return result
+
+    # -- the storage pass itself ---------------------------------------------
+    def storage_pass(self, now=None, budget_seconds=25.0):
+        """The records crew's storage pass, on its own cadence:
+        one verification slice, one bounded slice of each archive
+        family, the expired-cache purge, and one vacuum slice.
+        Every slice is row-bounded and deadline-aware, so the pass
+        can never stall a trading cycle; what does not fit waits
+        for the next pass, still due. Nothing here touches an
+        evidence table."""
+        now = time.time() if now is None else now
+        with self.farm.lock:
+            last = self.farm.get_setting("records_storage_last", "")
+            interval = self._param_float("storage_interval_seconds")
+            if last and now - float(last) < interval:
+                return {"ran": False, "ts": now,
+                        "next_due": float(last) + interval,
+                        "text": "Storage was tended %.0fs ago."
+                                % (now - float(last))}
+            self.farm.set_setting("records_storage_last", repr(now))
+            started = time.monotonic()
+            deadline = started + max(1.0, float(budget_seconds))
+            out = {"ran": True, "ts": now, "verify": None,
+                   "archive": {}, "vacuum": None, "errors": []}
+            steps = (("verify", lambda: self.verify_slice(now)),
+                     ("snapshots", lambda: self._slice_snapshots(now)),
+                     ("ledger", lambda: self._slice_ledger(now)),
+                     ("decisions", lambda: self._slice_decisions(now)),
+                     ("candidates", lambda: self._slice_candidates(now)),
+                     ("swarm", lambda: self._slice_swarm(now)),
+                     ("cache", lambda: self._slice_cache(now)))
+            step_seconds = {}
+            step_rows = {}
+            for name, step in steps:
+                if time.monotonic() > deadline and name != "verify":
+                    out.setdefault("deferred", []).append(name)
+                    continue
+                step_started = time.monotonic()
+                try:
+                    result = step()
+                    if name == "verify":
+                        out["verify"] = result
+                    elif result:
+                        out["archive"][name] = result
+                        if isinstance(result, dict):
+                            step_rows[name] = sum(
+                                int(v) for v in result.values()
+                                if isinstance(v, int))
+                except Exception as e:
+                    out["errors"].append("%s: %s" % (name, e))
+                    self._event(
+                        "records_storage", "error",
+                        "The storage pass's %s slice failed: %s: %s. "
+                        "Nothing was removed by that slice; the "
+                        "failure is recorded here."
+                        % (name, type(e).__name__, e),
+                        payload={"step": name,
+                                 "error_type": type(e).__name__,
+                                 "error": str(e)}, now=now)
+                finally:
+                    step_seconds[name] = time.monotonic() - step_started
+            vacuum_started = time.monotonic()
+            try:
+                out["vacuum"] = self._vacuum_slice(now)
+            except Exception as e:
+                out["errors"].append("vacuum: %s" % e)
+            step_seconds["vacuum"] = time.monotonic() - vacuum_started
+            moved = sum(sum(v.values()) if isinstance(v, dict) else 0
+                        for v in out["archive"].values())
+            out["moved"] = moved
+            out["seconds"] = time.monotonic() - started
+            out["step_seconds"] = step_seconds
+            sizing = self._resize_slice_budget(
+                step_seconds, step_rows, budget_seconds, len(steps), now)
+            out["slice_sizing"] = sizing
+            self._audit("storage_pass", now, detail={
+                "moved": moved, "archive": out["archive"],
+                "seconds": out["seconds"],
+                "step_seconds": step_seconds,
+                "slice_sizing": sizing,
+                "verify": {k: out["verify"].get(k) for k in
+                           ("ok", "tables", "bad", "rotation_done")}
+                if out["verify"] else None,
+                "vacuum": out["vacuum"], "errors": out["errors"]})
+            self.db.commit()
+            out["database_bytes"] = self._database_bytes()
+            out["text"] = (
+                "Storage pass: %d rows moved to verified archives, "
+                "%s, %d pages waiting to be returned."
+                % (moved,
+                   "verification slice clean"
+                   if out["verify"] and out["verify"].get("ok")
+                   else "verification found a problem (recorded)",
+                   (out["vacuum"] or {}).get("freelist_pages", 0)))
+            return out
+
+    def _storage_status(self, now):
+        """Cheap storage summary for status(). A farm too bare to
+        answer (no settings store, no storage tables yet) gets an
+        empty summary, never an error on a screen refresh."""
+        try:
+            states = self._rows("SELECT * FROM records_verify_state")
+            tables = [t for t in self._tables()
+                      if not t.startswith("sqlite_")]
+            archived = self._one(
+                "SELECT COALESCE(SUM(rows),0) s FROM "
+                "records_rollup_counts")
+            gz = self._one(
+                "SELECT COALESCE(SUM(rows),0) s FROM "
+                "records_archive_ledger")
+            return {
+                "pages": self._page_count(),
+                "freelist_pages": self.db.execute(
+                    "PRAGMA freelist_count").fetchone()[0],
+                "auto_vacuum": self.db.execute(
+                    "PRAGMA auto_vacuum").fetchone()[0],
+                "archived_rows_counted": int(
+                    (archived or {}).get("s") or 0),
+                "archived_rows_ledger": int((gz or {}).get("s") or 0),
+                "verify": {
+                    "verified": sum(1 for s in states
+                                    if s.get("last_ok") == 1),
+                    "bad": [s["table_name"] for s in states
+                            if s.get("last_ok") == 0],
+                    "tables": len(tables),
+                    "last_rotation": self.farm.get_setting(
+                        "records_verify_rotation_ts", "") or None}}
+        except Exception:
+            return {}
+
+    def maintenance(self, now=None):
+        """The records crew's storage pass (see storage_pass).
+
+        This used to read four settings a person had to set --
+        records_retention_days, records_retention_remove,
+        records_backup_keep, records_compact -- and with none of
+        them set, which was every farm on record, it did nothing
+        at all while the record grew. Those settings are retired:
+        nothing reads them any more. The windows are the crew's
+        own recorded parameters (records_params), each set from
+        what the program's readers demonstrably use, and every
+        pass is written to records_audit."""
+        now = time.time() if now is None else now
+        out = self.storage_pass(now)
+        return {"ts": now, "archive": out.get("archive"),
+                "pruned_backups": [], "compact": out.get("vacuum"),
+                "database_bytes": self._database_bytes(),
+                "storage": out,
+                "text": out.get("text", "Storage pass did not run.")}
+
     # -- status and the daily pass --------------------------------------------
+    def _db_threshold_event(self, now):
+        """The measured database-size event, or None.
+
+        Reads the live file's page count and freelist (cheap
+        pragmas on the keeper's own connection). Fires when the
+        reclaimable space crosses BOTH measured lines and the
+        file has grown a full step past the size at which the
+        last threshold pass ran -- the growth step is the
+        hysteresis that keeps one crossing to one pass. The
+        watermark advances only when a threshold pass actually
+        runs (background_pass), so a crossing the budget put
+        off fires again next pass instead of being lost."""
+        try:
+            def _pragma(name):
+                row = next(iter(self.db.execute("PRAGMA " + name)),
+                           None)
+                return int(row[0]) if row is not None else 0
+            page_size = _pragma("page_size")
+            total = _pragma("page_count") * page_size
+            free_bytes = _pragma("freelist_count") * page_size
+        except Exception:
+            return None
+        if total <= 0 or free_bytes < DB_FREELIST_MIN_BYTES:
+            return None
+        if free_bytes < DB_FREELIST_MIN_FRACTION * total:
+            return None
+        try:
+            watermark = float(self.farm.get_setting(
+                "records_db_threshold_watermark", "") or 0)
+        except Exception:
+            watermark = 0.0
+        if total < watermark + DB_GROWTH_STEP_BYTES:
+            return None
+        return {"total_bytes": total, "free_bytes": free_bytes,
+                "free_fraction": round(free_bytes / total, 4),
+                "watermark_before": watermark, "ts": now}
+
     def _due(self, now):
         last = self._last("run_due")
         if not last:
@@ -2334,6 +4027,7 @@ class RecordsKeeper:
                 "stale": [x for x in lanes
                           if x["stale"] and not x["missing"]],
                 "counts": counts, "database_bytes": self._database_bytes(),
+                "storage": self._storage_status(now),
                 "backups": len(backups),
                 "latest_backup": str(backups[-1]) if backups else None,
                 "trade_records": {
@@ -2344,28 +4038,64 @@ class RecordsKeeper:
                     "missing": max(0, picks_n - keepers_n)},
                 "ts": now, "text": text}
 
-    def run_due(self, now=None, analyze=True):
-        """The continuous keeper's one daily pass, when it is due.
+    def run_due(self, now=None, analyze=True, force_event=None):
+        """The continuous keeper's one daily pass, when it is due
+        -- or when an event forces it.
 
         Integrity first; a damaged database is reported and left
         exactly as it is, with a retry in an hour rather than a
         rescan every poll. A sound one is organised, exact copies
         are cleaned with a backup, and the final record is checked
         and saved. Archiving and compacting are never automatic.
+
+        force_event (events.py): a measured threshold crossing
+        -- the database-size event from _db_threshold_event --
+        runs this same pass on the event, in the records pass
+        that sees it, instead of the growth waiting for the
+        daily boundary. The daily interval then stands as the
+        backstop, measured from this run like any other.
         """
         now = time.time() if now is None else now
         started = time.monotonic()
         with self.farm.lock:
             is_due, last, next_due = self._due(now)
-            if not is_due:
+            if not is_due and not force_event:
                 return {"ok": True, "ran": False, "due": False,
                         "last_run": last["ts"] if last else None,
                         "next_due": next_due, "ts": now,
                         "text": "Records were already checked today."}
-            integrity = self._integrity()
+            # The gate: on a small record the full integrity check
+            # is cheap and stays. On a large one it takes minutes
+            # and already times out, so the pass runs one bounded
+            # verification slice and gates on the rotation's
+            # standing verdicts instead (see _rotation_integrity).
+            if self._page_count() <= self._param_int(
+                    "full_check_max_pages"):
+                integrity = self._integrity()
+            else:
+                self.verify_slice(now)
+                integrity = self._rotation_integrity()
             if not integrity["ok"]:
                 text = ("The records database is damaged. Nothing was "
                         "organised or removed.")
+                # The failure is an EVENT (events.py): the alert
+                # fires at this moment, in this pass. The hourly
+                # retry below is only the backstop that re-runs
+                # the pass if nothing sooner triggers one.
+                try:
+                    from . import events
+                    events.emit_alert(
+                        self.farm, events.RECORDS_FAILURE,
+                        "The records database failed its integrity "
+                        "check in the keeper's pass: %s. Nothing "
+                        "was organised or removed."
+                        % "; ".join(integrity["messages"][:3]),
+                        "records.run_due",
+                        payload={"messages":
+                                 integrity["messages"][:3]},
+                        now=now)
+                except Exception:
+                    pass
                 try:
                     self._audit("run_due", now,
                                 detail={"ok": False, "completed": False,
@@ -2390,9 +4120,14 @@ class RecordsKeeper:
                                 "by_table": cleaned["by_table"],
                                 "extra_rows": checked["extra_rows"],
                                 "orphan_rows": checked["orphan_rows"],
-                                "issues": checked["issues"], "text": text})
+                                "issues": checked["issues"], "text": text,
+                                "trigger": ("db_threshold_event"
+                                            if force_event else "due"),
+                                "event_trigger": force_event})
             self.db.commit()
         return {"ok": ok, "ran": True, "due": True, "ts": now,
+                "trigger": "db_threshold_event" if force_event
+                           else "due",
                 "organize": organised, "clean": cleaned,
                 "check": checked, "removed": cleaned["removed"],
                 # A broken chain stays loud and is rechecked within

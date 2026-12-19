@@ -10,7 +10,6 @@ from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
 
-from .alerts import urgent_exit_state
 from .timeutil import (day_bounds, format_day, format_time,
                        local_date, local_datetime, local_midnight,
                        parse_saved_time, timezone_name)
@@ -1453,8 +1452,8 @@ def plain_summary(farm, now=None):
             "no new trade will start.")
     if shadow["held"] and action_key == "picks":
         # Held means held: the first screen never invites you
-        # to switch an unproven test on. Approvals and urgent
-        # exits below still outrank this.
+        # to switch an unproven test on. Approvals below still
+        # outrank this.
         need = "No. You do not need to do anything."
         action_key = None
     stop = stop_state_plain(farm)
@@ -1471,21 +1470,8 @@ def plain_summary(farm, now=None):
         need = "Only if you want new things running again — press Resume."
         action_key = None
 
-    # An Ask-me-first exit outranks everything else on this screen,
-    # the stop included: the stop banner above still says the stop
-    # is on, and this trade is the one thing only you can finish.
-    # Reading it changes nothing -- alerts.sync_exit_alerts, called
-    # after a poll and when the window refreshes, owns the alert row
-    # and the one desktop notification.
-    urgent = urgent_exit_state(farm)
     action_button = ("Open Approvals" if action_key == "approvals"
                      else step["button"] if action_key else None)
-    if urgent["urgent"]:
-        running = "Needs you now"
-        doing = urgent["text"]
-        need = ("Yes. Press Decide now, read the trade, and kill it "
-                "yourself or leave it paused.")
-        action_key, action_button = "exit_approval", "Decide now"
 
     if started is None:
         money_line = "No fake money is set up yet."
@@ -1532,11 +1518,16 @@ def plain_summary(farm, now=None):
         "finished": finished,
         "stopped": stop["stopped"],
         "stop_banner": stop["banner"],
-        "urgent": urgent["urgent"],
-        "urgent_count": urgent["count"],
-        "urgent_banner": urgent["banner"],
-        "urgent_approval_id": urgent["approval_id"],
-        "urgent_waiting": urgent["waiting"],
+        # The Ask-me-first exit urgency is gone with its
+        # apparatus (v2.4.2 merge): planned sells execute on the
+        # trade's own plan and the only manual close is his Kill
+        # button, so nothing on this screen is ever exit-urgent.
+        # The keys stay, empty, for the readers that look for them.
+        "urgent": False,
+        "urgent_count": 0,
+        "urgent_banner": "",
+        "urgent_approval_id": None,
+        "urgent_waiting": [],
         "shadow": shadow, "entries_held": shadow["held"],
         "held_line": shadow["held_line"],
         "shadow_line": shadow["running_line"] + " " + shadow["summary"],
@@ -1752,11 +1743,12 @@ def kill_choices(farm):
 
     Shape: {"trades": {"kalshi-pick:12": "auto"|"ask"},
             "lanes":  {"kalshi-15m": "auto", "coins": "ask"}}
-    The trading lane's exit-permission table is the real record
-    (trade scope, plus type scope for market lengths and lane
-    scope for coins); the emergency_kill_choices setting is only
-    the fallback when that table is not there. Missing means not
-    chosen, which is always ask-me-first."""
+    The emergency_kill_choices setting is the record. (The old
+    exit-permission table it used to read first was removed with
+    the rest of that apparatus in the v2.4.2 merge; this reader
+    already fell back to the setting whenever the table was not
+    there.) Missing means not chosen, which is always
+    ask-me-first."""
     fn = getattr(getattr(farm, "trading", None), "exit_permissions",
                  None)
     if callable(fn):
@@ -2075,8 +2067,7 @@ def search_everything(farm, query, limit=120):
 def approval_plain(row):
     """A decision card in plain words; raw JSON stays in Details."""
     kind = str((row or {}).get("kind") or "")
-    labels = {"trade_exit": "Fake trade needs your decision",
-              "outward": "Something ready for you to send or list",
+    labels = {"outward": "Something ready for you to send or list",
               "dreaming": "Memory note to read",
               "shell": "Command to run on this computer",
               "destructive": "Move a file to trash"}
@@ -2084,21 +2075,7 @@ def approval_plain(row):
     detail = str((row or {}).get("detail") or "")
     parsed = _json_value(payload, {})
     lines = []
-    if kind == "trade_exit":
-        lines.append(detail or "A fake trade is paused and waiting for you.")
-        for key, label in (("symbol", "Trade"), ("product", "Trade"),
-                           ("ticker", "Trade"), ("reason", "Why"),
-                           ("current_price", "Last saved price"),
-                           ("price", "Last saved price"),
-                           ("pnl", "Made or lost so far"),
-                           ("dollars", "Fake money used")):
-            if isinstance(parsed, dict) and parsed.get(key) not in (None, ""):
-                value = parsed[key]
-                lines.append("%s: %s" % (label, plain_symbol(value)
-                                         if label == "Trade" else value))
-        lines.append("If you do nothing, it stays paused and no second "
-                     "alert is made for the same exit.")
-    elif kind == "dreaming":
+    if kind == "dreaming":
         lines.append(detail)
         # The payload is normally a report path. Read the actual note
         # when it is a local text file, so approval is never blind.

@@ -93,6 +93,7 @@ import urllib.parse
 from datetime import datetime, timezone
 from email.utils import parsedate_to_datetime
 
+from . import https_ctx
 from .trading import PublicDataError, fnum, http_get_json, iso, parse_iso
 
 GAMMA_BASE = "https://gamma-api.polymarket.com"
@@ -117,6 +118,34 @@ DEFAULT_MARKET_LIMIT = 100   # one Gamma request returns up to
 # book fetches stay capped by DEFAULT_BOOKS and the request budget
 DEFAULT_BOOKS = 3
 DEFAULT_MAX_REQUESTS = 6  # closed check/pages/books, a bounded cycle
+# The timing fit (Joshua, 2026-12-19): the numbers above were set
+# from guesses about a healthy connection, and on Joshua's PC the
+# markets page alone takes 12-14 seconds, so a cycle planned
+# around a 6-second call and one 100-market page kept dying on
+# the page. The lane now times every request it already makes
+# (polymarket_timings -- never an extra request; a 429 is a hard
+# stop and extra traffic is how you earn one), records every
+# cycle's start, finish and gap since the last completed check
+# (polymarket_cycles), and a worker derives the working numbers
+# from that record: the per-class call time the deadline
+# projection uses, the pacing between request starts, the page
+# size discovery is fetched in, and how many requests a cycle
+# may plan inside the window it is actually offered. Every
+# derived value is written to polymarket_timing_params with the
+# measurements behind it and its before/after in
+# polymarket_timing_fit, and re-derives as new timings land, so
+# the fit follows the machine in both directions. CALL_SECONDS,
+# REQUEST_INTERVAL, DEFAULT_MARKET_LIMIT and
+# DEFAULT_MAX_REQUESTS stay as the priors -- the starting values
+# until the record says otherwise. Derivation needs a real
+# record first: at least TIMING_MIN_ROWS timed requests with at
+# least TIMING_MIN_OK of them ok, inside the last week.
+TIMING_MIN_ROWS = 30
+TIMING_MIN_OK = 10
+TIMING_MIN_PAGES = 5       # ok page rows before a page size moves
+TIMING_WINDOW_SECONDS = 7 * 86400.0
+TIMING_REDERIVE_ROWS = 50  # new timed requests between derivations
+TIMING_REDERIVE_SECONDS = 86400.0
 # Clean-market bars, each with its reason, all parameters a caller
 # can change: a spread wider than 10 cents on a $1 share eats any
 # plausible edge before fees, and under $1,000 of liquidity a book
@@ -144,16 +173,19 @@ EDGE_BAR = 0.04            # after the market's own taker fee
 PROB_BAND = (0.12, 0.88)
 VOL_ROBUST = 0.20          # edge must survive vol moved this much
 TRADE_MAX_SPREAD = 0.05
-TRADE_MIN_LIQUIDITY = 10000.0
 # The strategy gates above (EDGE_BAR, PROB_BAND, VOL_ROBUST, the
 # liquidity floors, one trade per coin) are PRIORS now: the edge
 # analyst (edge.py) owns them and moves them from graded evidence.
 # The constants stay as the starting values and the fallback when
-# nothing has been learned yet. TRADE_MIN_LIQUIDITY is recorded as a
-# prior the analyst owns but does not move -- no live gate reads it
-# today (the trade path enforces the scan floor); the registry row
-# likewise keeps the priors, as the immutable declared starting
-# point, while edge_params holds the live learned values.
+# nothing has been learned yet. The old TRADE_MIN_LIQUIDITY
+# constant (10000.0) was removed in the v2.4.2 merge: no live gate
+# ever read it (the trade path enforces the scan floor) -- the
+# value's only record is edge.py's registered prior
+# (trade_liquidity), which the analyst names as registered but
+# never moved, there being no gate for a record to grade. The
+# registry row likewise keeps the priors, as the immutable
+# declared starting point, while edge_params holds the live
+# learned values.
 
 
 def _learned(farm, param):
@@ -273,6 +305,37 @@ CREATE TABLE IF NOT EXISTS polymarket_candidates(
  numbers TEXT);
 """
 
+# The timing record: kept out of SCHEMA above and ensured on
+# every startup, because SCHEMA only runs on a fresh database --
+# a database that already has its polymarket tables would never
+# grow these. CREATE IF NOT EXISTS makes the ensure free to run.
+TIMING_SCHEMA = """
+CREATE TABLE IF NOT EXISTS polymarket_timings(
+ id INTEGER PRIMARY KEY, ledger_id INTEGER, ts REAL, host TEXT,
+ path_class TEXT, bytes INTEGER, duration_s REAL, ttfb_s REAL,
+ body_s REAL, items INTEGER, outcome TEXT DEFAULT '');
+CREATE INDEX IF NOT EXISTS polymarket_timings_ts
+ ON polymarket_timings(ts);
+CREATE TABLE IF NOT EXISTS polymarket_cycles(
+ id INTEGER PRIMARY KEY, started_ts REAL, finished_ts REAL,
+ kind TEXT DEFAULT 'full', ok INTEGER DEFAULT 0, status TEXT,
+ requests INTEGER DEFAULT 0, window_s REAL, gap_s REAL);
+CREATE INDEX IF NOT EXISTS polymarket_cycles_started
+ ON polymarket_cycles(started_ts);
+CREATE TABLE IF NOT EXISTS polymarket_timing_params(
+ param TEXT PRIMARY KEY, value REAL, updated_ts REAL,
+ samples INTEGER DEFAULT 0, evidence TEXT DEFAULT '');
+CREATE TABLE IF NOT EXISTS polymarket_timing_fit(
+ id INTEGER PRIMARY KEY, ts REAL, param TEXT, before REAL,
+ after REAL, samples INTEGER DEFAULT 0, evidence TEXT DEFAULT '');
+"""
+
+
+def _ensure_timing_schema(farm):
+    for statement in TIMING_SCHEMA.split(";"):
+        if statement.strip():
+            farm.db.execute(statement)
+
 # The one shadow record this slice writes: the market's own price on
 # a clean market, once a day, graded against the real result if the
 # market is later seen closed and decided. That is calibration
@@ -292,6 +355,7 @@ def ensure_schema(farm):
             for statement in SCHEMA.split(";"):
                 if statement.strip():
                     farm.db.execute(statement)
+        _ensure_timing_schema(farm)
         farm.db.execute(
             "INSERT OR IGNORE INTO polymarket_state(id) VALUES(1)")
         if not was:
@@ -606,6 +670,251 @@ def model_probability(kind, spot, strike, vol_daily, days):
                         + weight * _cdf((-b - mu * days) / sd)))
 
 
+class TimedJsonGetter:
+    """The lane's default getter: the same single request
+    trading.http_get_json makes, with the stopwatch left on.
+
+    It exists so the timing record can carry the reply's size
+    and the split between waiting for the first byte and
+    reading the body -- the split that shows a stall (a page
+    that arrives 96% and then hangs reads as a long body time
+    on a healthy first byte). It makes no request http_get_json
+    would not make, and adds none. last_timing is reset at the
+    start of every call and filled only when a reply actually
+    arrives, so a failed request records no size.
+    """
+
+    def __init__(self):
+        self.last_timing = None
+
+    def __call__(self, url, timeout=15):
+        self.last_timing = None
+        req = urllib.request.Request(url, headers={
+            "User-Agent": "Agent-Farm/1.3 (read-only public data)",
+            "Accept": "application/json"})
+        started = time.monotonic()
+        # The timeout is the request's WHOLE budget, not just a
+        # socket inactivity bound (v2.4.2 merge, on the live XP
+        # evidence): urlopen's timeout alone lets a slow-drip
+        # body hold read() for minutes -- the page that arrived
+        # 96% and then hung -- because every drip restarts the
+        # inactivity clock. The body is therefore read in chunks
+        # against a hard end time, and a reply that has not
+        # finished inside its budget is cut: the request fails
+        # as a network error and the check ends on time instead
+        # of the lane's last success freezing for hours behind
+        # one stalled page.
+        end = started + max(0.1, float(timeout))
+        with https_ctx.urlopen(
+                req, timeout=min(float(timeout), 15.0)) as r:
+            ttfb = time.monotonic() - started
+            chunks = []
+            while True:
+                if time.monotonic() >= end:
+                    raise TimeoutError(
+                        "Polymarket reply did not finish inside "
+                        "%.1f seconds; the read was cut so the "
+                        "check can end on time."
+                        % float(timeout))
+                chunk = r.read(65536)
+                if not chunk:
+                    break
+                chunks.append(chunk)
+            body = b"".join(chunks)
+            body_s = time.monotonic() - started - ttfb
+        self.last_timing = {"bytes": len(body), "ttfb_s": ttfb,
+                            "body_s": body_s}
+        return json.loads(body.decode("utf-8"))
+
+
+TIMED_GETTER = TimedJsonGetter()
+
+_GAMMA_HOST = urllib.parse.urlparse(GAMMA_BASE).netloc
+_CLOB_HOST = urllib.parse.urlparse(CLOB_BASE).netloc
+
+
+def _path_class(url):
+    """What kind of request a URL is, for the timing record."""
+    parts = urllib.parse.urlparse(url)
+    if parts.netloc == _CLOB_HOST and parts.path.startswith("/book"):
+        return "book"
+    if parts.netloc == _GAMMA_HOST:
+        if parts.path.startswith("/tags"):
+            return "tag"
+        if parts.path.startswith("/markets"):
+            return "markets_by_id" if "id=" in parts.query \
+                else "markets_page"
+    return "other"
+
+
+def _percentile(values, pct):
+    ordered = sorted(values)
+    if not ordered:
+        return None
+    idx = int(math.ceil(pct / 100.0 * len(ordered))) - 1
+    return ordered[max(0, min(idx, len(ordered) - 1))]
+
+
+def _median(values):
+    return _percentile(values, 50)
+
+
+def timing_params(farm):
+    """The derived timing values currently in force, by name."""
+    ensure_schema(farm)
+    return {r["param"]: float(r["value"]) for r in farm.q(
+        "SELECT param,value FROM polymarket_timing_params")}
+
+
+def _records_busy_share(farm, since, until):
+    """The share of the span the records crew's storage passes
+    spent working this same database, from the keeper's own
+    audit rows (each storage pass records its measured seconds).
+    On the slow-disk machines this lane runs on, that work is
+    what shrinks the window a check is really offered: the
+    venue's timings alone would plan for a window the machine
+    cannot give (XP stall evidence, v2.4.2 merge). No audit
+    record, no derate -- the share is measured or it is zero."""
+    span = float(until) - float(since)
+    if span <= 0:
+        return 0.0
+    try:
+        rows = farm.q(
+            "SELECT detail FROM records_audit "
+            "WHERE kind='storage_pass' AND ts>=? AND ts<=?",
+            (float(since), float(until)))
+    except Exception:
+        return 0.0
+    busy = 0.0
+    for row in rows or []:
+        try:
+            detail = json.loads((row or {}).get("detail") or "{}")
+            busy += float(detail.get("seconds") or 0.0)
+        except Exception:
+            continue
+    return min(1.0, busy / span)
+
+
+def derive_timing_fit(farm, now=None):
+    """Set the lane's working numbers from its own timing record.
+
+    The worker Joshua asked for (2026-12-19): match the timing,
+    measure the gap, get an actual number, and fix the program
+    with it. Everything below is computed from polymarket_timings
+    and polymarket_cycles -- the traffic the lane already made
+    and the windows it was actually offered -- and every value
+    that moves is written with its before/after and the
+    measurements behind it. Nothing here makes a request.
+
+    Derived, once the record is big enough to mean anything:
+    call_seconds (per request class and overall) is the 95th
+    percentile of measured ok durations, so the deadline
+    projection plans for the call this machine really makes,
+    not a guessed 6 seconds. interval_seconds is the median ok
+    duration, bounded to [0.5, 5.0] so pacing can neither burst
+    nor stall: a slow machine's requests are already far apart,
+    a fast machine's starts space by one typical reply.
+    pace_unit_seconds is the interval plus the non-page 95th
+    percentile -- what one more planned request costs a cycle.
+    page_limit shrinks the discovery page when a full page's
+    measured cost (at the lane's real throughput: bytes per
+    market over bytes per second) overruns a quarter of the
+    window cycles are typically offered -- sized so a page
+    fits that share, so one stalled page can no longer be the
+    whole check. When a full page already fits, no limit is
+    set and discovery stays one page, as before.
+    """
+    now = time.time() if now is None else now
+    ensure_schema(farm)
+    current = timing_params(farm)
+    rows = farm.q(
+        "SELECT * FROM polymarket_timings WHERE ts>=? ORDER BY ts",
+        (now - TIMING_WINDOW_SECONDS,))
+    if len(rows) < TIMING_MIN_ROWS:
+        return current
+    ok = [r for r in rows if r.get("outcome") == "ok"
+          and r.get("duration_s")]
+    if len(ok) < TIMING_MIN_OK:
+        return current
+    durations = [float(r["duration_s"]) for r in ok]
+    p50 = _percentile(durations, 50)
+    p95 = _percentile(durations, 95)
+    fit = {"call_seconds": p95, "p50_seconds": p50,
+           "p95_seconds": p95,
+           "interval_seconds": min(5.0, max(0.5, p50))}
+    classes = {}
+    for cls in ("markets_page", "markets_by_id", "tag", "book",
+                "other"):
+        ds = [float(r["duration_s"]) for r in ok
+              if r.get("path_class") == cls]
+        if len(ds) >= 3:
+            classes[cls] = _percentile(ds, 95)
+            fit["call_seconds_" + cls] = classes[cls]
+    non_page = [float(r["duration_s"]) for r in ok
+                if r.get("path_class") != "markets_page"]
+    fit["pace_unit_seconds"] = fit["interval_seconds"] + (
+        _percentile(non_page, 95) if len(non_page) >= 3 else p95)
+    pages = [r for r in ok if r.get("path_class") == "markets_page"
+             and r.get("bytes") and r.get("items")]
+    windows = [float(r["window_s"]) for r in farm.q(
+        "SELECT window_s FROM polymarket_cycles WHERE window_s "
+        "IS NOT NULL ORDER BY id DESC LIMIT 50")]
+    window_median = _median(windows) if windows else None
+    records_busy_share = _records_busy_share(
+        farm, now - TIMING_WINDOW_SECONDS, now)
+    window_effective = None
+    if window_median is not None:
+        candidate = window_median * (1.0 - records_busy_share)
+        window_effective = candidate if candidate > 0 else window_median
+    if len(pages) >= TIMING_MIN_PAGES and windows:
+        throughput = _median([float(r["bytes"])
+                              / float(r["duration_s"]) for r in pages])
+        per_market = _median([float(r["bytes"])
+                              / float(r["items"]) for r in pages])
+        target = 0.25 * window_effective
+        if throughput and per_market:
+            full_page = DEFAULT_MARKET_LIMIT * per_market \
+                / throughput
+            fit["page_target_seconds"] = target
+            fit["records_busy_share"] = records_busy_share
+            fit["window_effective_seconds"] = window_effective
+            fit["page_throughput_bps"] = throughput
+            fit["page_bytes_per_market"] = per_market
+            fit["page_full_seconds"] = full_page
+            if full_page > target:
+                limit = int(round(target * throughput
+                                  / per_market))
+                fit["page_limit"] = float(min(
+                    DEFAULT_MARKET_LIMIT, max(10, limit)))
+            elif "page_limit" in current:
+                # A limit was in force and a full page fits
+                # again on this machine: record the way back.
+                fit["page_limit"] = float(DEFAULT_MARKET_LIMIT)
+    evidence = json.dumps({
+        "rows": len(rows), "ok": len(ok), "p50": p50, "p95": p95,
+        "class_p95": classes, "fit": fit,
+        "page_rows": len(pages), "cycle_windows": len(windows),
+        "window_median": window_median,
+        "records_busy_share": records_busy_share,
+        "window_effective": window_effective})
+    for param, value in sorted(fit.items()):
+        before = current.get(param)
+        if before is not None and abs(before - value) < 1e-9:
+            continue
+        farm.ex(
+            "INSERT INTO polymarket_timing_params(param,value,"
+            "updated_ts,samples,evidence) VALUES(?,?,?,?,?) "
+            "ON CONFLICT(param) DO UPDATE SET value=excluded.value,"
+            "updated_ts=excluded.updated_ts,"
+            "samples=excluded.samples,evidence=excluded.evidence",
+            (param, float(value), now, len(rows), evidence))
+        farm.ex(
+            "INSERT INTO polymarket_timing_fit(ts,param,before,"
+            "after,samples,evidence) VALUES(?,?,?,?,?,?)",
+            (now, param, before, float(value), len(rows), evidence))
+    return timing_params(farm)
+
+
 class PolymarketClient:
     """Every Polymarket request goes through here, and only here.
 
@@ -617,14 +926,45 @@ class PolymarketClient:
     one budget and one timed Polymarket-only pause.
     """
 
-    def __init__(self, farm, getter=http_get_json, clock=time.time,
+    def __init__(self, farm, getter=TIMED_GETTER, clock=time.time,
                  sleeper=time.sleep, interval=REQUEST_INTERVAL,
                  budgets=BUDGETS):
         self.farm, self.getter = farm, getter
         self.clock, self.sleeper = clock, sleeper
         self.interval, self.budgets = float(interval), tuple(budgets)
+        # Whether the getter takes a timeout (the timed default
+        # getter does; plain test getters take the URL only).
+        # Decided once, here, so get() never has to guess -- and
+        # never retries a request to find out.
+        try:
+            import inspect
+            self._getter_timeout = "timeout" in \
+                inspect.signature(getter).parameters
+        except (TypeError, ValueError):
+            self._getter_timeout = False
         self._lock = threading.Lock()
+        # The timing fit the lane derived from this machine's own
+        # record (derive_timing_fit); empty until the lane sets
+        # it, and every reader falls back to the priors above.
+        self.timing_fit = {}
         ensure_schema(farm)
+
+    def _pacing(self):
+        """Seconds between request starts: the derived fit when
+        the lane has one, else this client's interval prior."""
+        value = self.timing_fit.get("interval_seconds")
+        return self.interval if value is None else float(value)
+
+    def _call_seconds(self, url):
+        """Projected seconds one call to this URL costs, for the
+        deadline projection in _reserve: the derived per-class
+        95th percentile when the record has one, then the derived
+        overall, then the CALL_SECONDS prior."""
+        cls = _path_class(url)
+        value = self.timing_fit.get("call_seconds_" + cls)
+        if value is None:
+            value = self.timing_fit.get("call_seconds")
+        return CALL_SECONDS if value is None else float(value)
 
     def state(self):
         return self.farm.one(
@@ -677,7 +1017,7 @@ class PolymarketClient:
                 stamps = sorted(r[0] for r in farm.db.execute(
                     "SELECT ts FROM polymarket_requests WHERE ts>?",
                     (now - max(w for w, _c in self.budgets),)))
-                start = max(now, stamps[-1] + self.interval
+                start = max(now, stamps[-1] + self._pacing()
                             if stamps else now)
                 wait = 0.0
                 for window, cap in self.budgets:
@@ -694,7 +1034,8 @@ class PolymarketClient:
                         "running.", budget=True,
                         resume_ts=start + wait)
                 if deadline_ts is not None \
-                        and start + CALL_SECONDS > deadline_ts:
+                        and start + self._call_seconds(url) \
+                        > deadline_ts:
                     raise PublicDataError(
                         "No time left in this check for another "
                         "Polymarket request; what was saved stays "
@@ -756,6 +1097,26 @@ class PolymarketClient:
              % code))
         return until
 
+    def _record_timing(self, ledger_id, url, start, duration,
+                       outcome, out):
+        """One row of the timing record for a request that was
+        already made -- never a request of its own, and a failed
+        write never loses the request it measured."""
+        try:
+            meta = getattr(self.getter, "last_timing", None) or {}
+            parts = urllib.parse.urlparse(url)
+            self.farm.ex(
+                "INSERT INTO polymarket_timings(ledger_id,ts,host,"
+                "path_class,bytes,duration_s,ttfb_s,body_s,items,"
+                "outcome) VALUES(?,?,?,?,?,?,?,?,?,?)",
+                (ledger_id, start, parts.netloc, _path_class(url),
+                 meta.get("bytes"), round(float(duration), 4),
+                 meta.get("ttfb_s"), meta.get("body_s"),
+                 len(out) if isinstance(out, list) else None,
+                 outcome))
+        except Exception:
+            pass
+
     def get(self, url, deadline_ts=None):
         """One paced, ledgered GET. Never retried, whatever happens."""
         with self._lock:
@@ -763,10 +1124,25 @@ class PolymarketClient:
             delay = start - self.clock()
             if delay > 0:
                 self.sleeper(delay)
+            began = time.monotonic()
+            out, outcome = None, "error"
             try:
-                out = self.getter(url)
+                if self._getter_timeout and deadline_ts is not None:
+                    # The request's whole budget is the time this
+                    # check actually has left (v2.4.2 merge): the
+                    # projection in _reserve decided the call fits,
+                    # and the getter now enforces that the call
+                    # ENDS inside the window too -- one stalled
+                    # reply can no longer eat the whole cycle and
+                    # freeze the lane's last success for hours.
+                    out = self.getter(
+                        url, timeout=max(
+                            1.0, float(deadline_ts) - self.clock()))
+                else:
+                    out = self.getter(url)
             except urllib.error.HTTPError as e:
-                self._outcome(ledger_id, "http_%d" % e.code, e)
+                outcome = "http_%d" % e.code
+                self._outcome(ledger_id, outcome, e)
                 if e.code not in (429, 403):
                     raise
                 # 429 is a rate limit; 403 here is a block. Both get
@@ -784,26 +1160,39 @@ class PolymarketClient:
                     "Polymarket could not be reached (%s). No retry "
                     "was made; the next scheduled check tries again "
                     "inside the same budget." % e) from e
-            self._outcome(ledger_id, "ok")
-            state = self.state()
-            if state.get("last_429") and self.clock() \
-                    - float(state["last_429"]) >= STREAK_RESET_SECONDS:
-                self.farm.ex("UPDATE polymarket_state SET streak=0,"
-                             "paused_until=0,last_429=0 WHERE id=1")
-            return out
+            else:
+                outcome = "ok"
+                self._outcome(ledger_id, "ok")
+                state = self.state()
+                if state.get("last_429") and self.clock() \
+                        - float(state["last_429"]) \
+                        >= STREAK_RESET_SECONDS:
+                    self.farm.ex(
+                        "UPDATE polymarket_state SET streak=0,"
+                        "paused_until=0,last_429=0 WHERE id=1")
+                return out
+            finally:
+                self._record_timing(ledger_id, url, start,
+                                    time.monotonic() - began,
+                                    outcome, out)
 
     def markets(self, limit=DEFAULT_MARKET_LIMIT, deadline_ts=None,
-                tag_id=None):
+                tag_id=None, offset=0):
         """Active, open markets, most 24-hour volume first.
 
         tag_id is Gamma's own documented filter (the crypto tag,
         resolved once through /tags/slug/crypto and cached), so the
         paper lane sees coin markets instead of only the top-50
-        sports page. One request either way.
+        sports page. offset is Gamma's own pagination, used by the
+        lane to fetch the same discovery breadth in pages sized
+        from the timing record instead of one page that can stall
+        whole.
         """
         params = {"active": "true", "closed": "false",
                   "limit": max(1, int(limit)), "order": "volume24hr",
                   "ascending": "false"}
+        if offset:
+            params["offset"] = max(0, int(offset))
         if tag_id:
             params["tag_id"] = int(tag_id)
         out = self.get(GAMMA_BASE + "/markets?"
@@ -840,7 +1229,7 @@ class PolymarketLane:
     sleeper are injectable so every test runs offline.
     """
 
-    def __init__(self, farm, getter=http_get_json, clock=time.time,
+    def __init__(self, farm, getter=TIMED_GETTER, clock=time.time,
                  sleeper=time.sleep, client=None):
         self.farm, self.clock = farm, clock
         ensure_schema(farm)
@@ -975,6 +1364,56 @@ class PolymarketLane:
                               or get("trading_stopped") == "1"
                               or get("polymarket_off") == "1")
 
+    # -- the timing fit ---------------------------------------------------
+    def _refresh_timing_fit(self, now):
+        """Derive the working numbers from the timing record when
+        the record has grown enough to mean something new, and
+        hand the fit to the client. Local bookkeeping only -- it
+        never makes a request, and a failure here never loses a
+        poll: the priors simply stay in force."""
+        try:
+            total = self.farm.one(
+                "SELECT COUNT(*) AS n FROM polymarket_timings")
+            total = int((total or {}).get("n") or 0)
+            fit_ts = float(self._meta("timing_fit_ts") or 0.0)
+            fit_rows = int(float(self._meta("timing_fit_rows")
+                                 or 0))
+            due = total >= TIMING_MIN_ROWS and (
+                not fit_ts
+                or total - fit_rows >= TIMING_REDERIVE_ROWS
+                or (total > fit_rows
+                    and now - fit_ts >= TIMING_REDERIVE_SECONDS))
+            if due:
+                derive_timing_fit(self.farm, now)
+                self._meta("timing_fit_ts", now)
+                self._meta("timing_fit_rows", total)
+            self.client.timing_fit = timing_params(self.farm)
+        except Exception:
+            pass
+        return self.client.timing_fit
+
+    def _derived_request_cap(self, now, deadline_ts, caller_max):
+        """How many requests this cycle may plan: the caller's
+        bound, lowered to what the window it was actually
+        offered can hold at the measured pace (one planned
+        request costs pace_unit_seconds). No fit yet -- or no
+        pace in the fit -- and the caller's bound stands."""
+        unit = self.client.timing_fit.get("pace_unit_seconds")
+        if not unit:
+            return caller_max
+        window = (deadline_ts - now) if deadline_ts else POLL_SECONDS
+        if window <= 0:
+            return caller_max
+        return max(1, min(int(caller_max), int(window // float(unit))))
+
+    def _page_size(self, market_limit):
+        """The discovery page size: the derived fit when there is
+        one, else the caller's limit as one page, as before."""
+        fit = self.client.timing_fit.get("page_limit")
+        if fit is None:
+            return int(market_limit)
+        return max(1, min(int(market_limit), int(fit)))
+
     # -- the bounded check ----------------------------------------------
     def due(self, now=None):
         now = self.clock() if now is None else now
@@ -984,11 +1423,60 @@ class PolymarketLane:
         last = state.get("last_check")
         return last is None or now - float(last) >= POLL_SECONDS
 
-    def poll_cycle(self, now=None, deadline_ts=None,
-                   max_requests=DEFAULT_MAX_REQUESTS,
-                   market_limit=DEFAULT_MARKET_LIMIT,
-                   book_count=DEFAULT_BOOKS, care_only=False,
-                   **bars):
+    def poll_cycle(self, now=None, deadline_ts=None, _record=True,
+                   **kwargs):
+        """One bounded check, with the cycle itself on record.
+
+        Every run lands in polymarket_cycles: when it started,
+        when it finished, the window it was offered, whether it
+        completed, and the gap since the last completed check --
+        the gap is the number the timing fit reads, and the one
+        that stayed invisible while this lane starved. Recording
+        never loses the poll: a failed write is swallowed and
+        the result stands.
+        """
+        now = self.clock() if now is None else now
+        gap = None
+        if _record:
+            try:
+                prev = self.farm.one(
+                    "SELECT finished_ts FROM polymarket_cycles "
+                    "WHERE ok=1 ORDER BY id DESC LIMIT 1")
+                last_ok = (prev or {}).get("finished_ts")
+                if last_ok is None:
+                    last_ok = self.client.state().get("last_ok")
+                if last_ok:
+                    gap = now - float(last_ok)
+            except Exception:
+                gap = None
+        result = None
+        try:
+            result = self._poll_cycle(
+                now=now, deadline_ts=deadline_ts, **kwargs)
+            return result
+        finally:
+            if _record:
+                try:
+                    self.farm.ex(
+                        "INSERT INTO polymarket_cycles(started_ts,"
+                        "finished_ts,kind,ok,status,requests,"
+                        "window_s,gap_s) VALUES(?,?,?,?,?,?,?,?)",
+                        (now, self.clock(),
+                         "care" if kwargs.get("care_only")
+                         else "full",
+                         1 if (result or {}).get("ok") else 0,
+                         (result or {}).get("status") or "",
+                         int((result or {}).get("requests") or 0),
+                         (deadline_ts - now) if deadline_ts
+                         else None, gap))
+                except Exception:
+                    pass
+
+    def _poll_cycle(self, now=None, deadline_ts=None,
+                    max_requests=DEFAULT_MAX_REQUESTS,
+                    market_limit=DEFAULT_MARKET_LIMIT,
+                    book_count=DEFAULT_BOOKS, care_only=False,
+                    **bars):
         """One bounded check: settle, fill, discover, judge, trade.
 
         At most max_requests network requests, in money-first order:
@@ -1013,7 +1501,7 @@ class PolymarketLane:
         if self._stopped() and not care_only:
             if self._paper_rows(("open",)):
                 return self.poll_cycle(
-                    now=now, deadline_ts=deadline_ts,
+                    now=now, deadline_ts=deadline_ts, _record=False,
                     max_requests=max_requests,
                     market_limit=market_limit, book_count=book_count,
                     care_only=True, **bars)
@@ -1034,6 +1522,9 @@ class PolymarketLane:
                 "none were made."))
             return result
         before = self._request_count()
+        self._refresh_timing_fit(now)
+        max_requests = self._derived_request_cap(
+            now, deadline_ts, max_requests)
         stopped = [""]      # a rate limit, or the core page failing
         no_more = [False]   # this check's request room is spent
         fail = ["", ""]     # how the last refused/failed call went
@@ -1216,8 +1707,9 @@ class PolymarketLane:
                             now, ok=result["ok"],
                             advance=really_stopped)
             return result
+        page_size = self._page_size(market_limit)
         page, ok = fetch(lambda: self.client.markets(
-            market_limit, deadline_ts), core=True)
+            page_size, deadline_ts), core=True)
         if not ok or not isinstance(page, list):
             result["requests"] = self._request_count() - before
             if not result["status"]:
@@ -1245,6 +1737,22 @@ class PolymarketLane:
                             ok=False)
             return result
         pages = [page]
+        # The rest of the discovery breadth, in pages of the
+        # derived size: the first page is the check's core (its
+        # failure failed the check above); later pages are not --
+        # a refusal or error on one is noted by fetch and the
+        # pages already saved still count, so a slow connection
+        # costs breadth, not the whole check.
+        collected = len(page)
+        while collected < int(market_limit) \
+                and len(page) >= page_size and not stopped[0]:
+            nxt, ok = fetch(lambda: self.client.markets(
+                page_size, deadline_ts, offset=collected))
+            if not ok or not isinstance(nxt, list) or not nxt:
+                break
+            pages.append(nxt)
+            collected += len(nxt)
+            page = nxt
         if paper["on"] and remaining() >= 2 and not stopped[0]:
             tag = self._meta("crypto_tag_id")
             if not tag:
@@ -1255,7 +1763,7 @@ class PolymarketLane:
                     self._meta("crypto_tag_id", tag)
             if tag and remaining() >= 1:
                 crypto, ok = fetch(lambda: self.client.markets(
-                    100, deadline_ts, tag_id=tag))
+                    page_size, deadline_ts, tag_id=tag))
                 if ok and isinstance(crypto, list):
                     pages.append(crypto)
         merged = {}
@@ -1762,7 +2270,19 @@ class PolymarketLane:
         edge = self._edge(prob_used, ask, row["fee_rate"])
         spread = (ask - book["best_bid"]
                   if book.get("best_bid") is not None else None)
-        if edge < _edge_bar(self.farm):
+        # The packet worker's proven counter for this cell
+        # (packet_learning.py, riding on the band record): a
+        # counter proven on held-out packet record demands its
+        # measured shortfall on top of the lane's bar.  A
+        # stand-down counter already pulled the chance to the
+        # price in band calibration, so its edge fails any bar;
+        # either way the refusal below names the counter.
+        counter = (band or {}).get("packet_counter") or {}
+        bar = _edge_bar(self.farm)
+        if counter.get("kind") == "extra_demand" \
+                and counter.get("extra_demand"):
+            bar += float(counter["extra_demand"])
+        if edge < bar:
             why = ("on the real book: model %.1f%%, ask %.1fc, "
                    "edge %.1fc after fees%s -- no trade"
                    % (cand["model_prob"] * 100, ask * 100,
@@ -1776,6 +2296,9 @@ class PolymarketLane:
                 # steering pulled the chance to the price, so
                 # there was no edge to take (accuracy.py).
                 why += " " + (band.get("plain") or "")
+            if counter:
+                why += " Packet counter: " \
+                    + (counter.get("plain") or "")
             return None, why
         fee_share = (row["fee_rate"] or 0.0) * ask * (1.0 - ask)
         cost = ask + fee_share
@@ -1798,6 +2321,12 @@ class PolymarketLane:
         gov_fraction = gov["fraction"] if gov else 0.10
         gov_multiplier = gov["multiplier"] if gov else 1.0
         target = gov_fraction * kelly * allowance * gov_multiplier
+        if counter.get("size_factor") is not None \
+                and float(counter["size_factor"]) < 1:
+            # The proven packet counter shrinks this cell's
+            # size to the share of the price its record
+            # justifies (packet_learning.py).
+            target *= float(counter["size_factor"])
         qty = int(min(depth, target / cost)) if cost else 0
         minimum = int(math.ceil(book.get("min_order_size")
                                 or row.get("min_order_size") or 1))

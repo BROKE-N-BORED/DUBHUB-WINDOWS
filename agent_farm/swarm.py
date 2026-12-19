@@ -1671,8 +1671,9 @@ class Swarm:
     def _local_check(self, what):
         f = self.farm
         if what == "alerts":
-            from .alerts import sync_exit_alerts
-            return sync_exit_alerts(f)
+            from .alerts import engine_alerts, sync_record_alerts
+            sync_record_alerts(f)
+            return {"alerts": engine_alerts(f)}
         if what == "approvals":
             rows = f.q("SELECT id,kind,detail,created FROM approvals "
                        "WHERE status='waiting' ORDER BY id")
