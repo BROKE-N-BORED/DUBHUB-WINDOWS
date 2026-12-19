@@ -57,12 +57,10 @@ timer makes -- and nothing else:
   the rate can never double -- bounded to end a whole hung
   request before the next minute. A heavy minute skips it and it
   stays due.
-* After that one check, a waiting Ask-me-first exit gets its one
-  alert (``agent_farm.alerts``): a saved row, one desktop
-  notification where the computer has one, and the urgent words in
-  this heartbeat, so a closed app still reaches you and an open
-  one shows the banner. One per trade episode, never a minute-by-
-  minute repeat, and a notification problem never fails the check.
+* After that one check, the live engine alerts sync
+  (``agent_farm.alerts``): broken records and other real engine
+  events stay loud in this heartbeat until they resolve, and a
+  notification problem never fails the check.
 
 No account, no key, no secret exists to put in a service file, and
 none is written: the generated files carry only the app, data and
@@ -115,11 +113,16 @@ POLL_SECONDS = 60
 # One check a minute, and a check itself can take most of a minute,
 # so only a silence well past that is called a gap.
 GAP_SECONDS = 150
-# The keeper's own cadence, nothing to do with the minute: first pass
-# half a minute after the watcher is up (the first poll goes first),
-# then a bounded pass every three minutes
-# (a quarter hour left 19 new picks behind their keeper live); the daily integrity pass
-# rides inside it only when due and only while the budget has room.
+# The keeper's BACKSTOP cadence, nothing to do with the minute:
+# its passes are triggered by events (an in-process alert wakes
+# the records loop the moment work lands -- _on_program_event);
+# these numbers only bound how long the loop may sleep before
+# a pass that catches whatever arrived without an event. First
+# pass half a minute after the watcher is up (the first poll
+# goes first), then a bounded pass at most every three minutes
+# (a quarter hour left 19 new picks behind their keeper live);
+# the daily integrity pass rides inside it only when due and
+# only while the budget has room.
 RECORDS_FIRST_SECONDS = 30
 RECORDS_SECONDS = 180
 RECORDS_BUDGET_SECONDS = 30.0
@@ -1061,14 +1064,23 @@ def _refresh_pause(farm):
 
 
 def _sync_alerts(farm, now, notifier=None):
-    """alerts.sync_exit_alerts, found the same way the farm is: this
-    file also runs as itself, with no package around it."""
+    """The live engine-alert sync, found the same way the farm is:
+    this file also runs as itself, with no package around it.
+    Broken records stay loud: the records chain is re-verified and
+    every unresolved engine alert rides in the heartbeat until it
+    resolves. (The old exit-approval alert sync was removed with
+    its apparatus in the v2.4.2 merge; planned sells need no
+    alert, and the only manual close is his Kill button.)"""
     if __package__:
-        from .alerts import sync_exit_alerts
+        from .alerts import engine_alerts, sync_record_alerts
     else:
         sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
-        from agent_farm.alerts import sync_exit_alerts
-    return sync_exit_alerts(farm, now=now, notifier=notifier)
+        from agent_farm.alerts import engine_alerts, sync_record_alerts
+    sync_record_alerts(farm, now=now)
+    rows = engine_alerts(farm, now=now)
+    return {"new": [], "count": len(rows), "urgent": bool(rows),
+            "banner": rows[0]["text"] if rows else "",
+            "alerts": rows}
 
 
 def _real_cycle(farm):
@@ -1080,6 +1092,32 @@ def _real_cycle(farm):
         sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
         from agent_farm.realexec import real_cycle
     return real_cycle(getattr(farm, "data_dir"))
+
+
+def watcher_owns_cycles(farm, now=None):
+    """True when a live watcher is the worker for this farm's
+    cycles, from its own heartbeat row: the watcher beats once a
+    cycle, and GAP_SECONDS is the program's own bound for calling
+    that silence a gap. The app window reads this before running
+    any farm cycle in-process (v2.4.2 merge, XP stall evidence):
+    while the watcher owns the cycles the window is a viewer of
+    the watcher's record, not a second worker racing it for the
+    same database on the same disk. No heartbeat row, a stale
+    one, or any read problem means the watcher is not the owner
+    and the window keeps its standalone behaviour."""
+    now = time.time() if now is None else now
+    try:
+        row = farm.one(
+            "SELECT * FROM lane_heartbeat WHERE lane='watcher'")
+    except Exception:
+        return False
+    if not row or not row.get("last_check"):
+        return False
+    try:
+        age = float(now) - float(row["last_check"])
+    except (TypeError, ValueError):
+        return False
+    return -GAP_SECONDS <= age <= GAP_SECONDS
 
 
 def watcher_cycle(farm, now=None, notifier=None):
@@ -1191,18 +1229,17 @@ def watcher_cycle(farm, now=None, notifier=None):
                   "while its pause lasts. "
                   + detail)
     detail += gap_text
-    # The check may just have paused an Ask-me-first trade, or one
-    # may have been waiting since before this process started.
-    # Either way it alerts once here, app open or closed, and the
-    # urgent words ride in the heartbeat until you decides. The
-    # sync swallows its own problems; this guard is for the import.
+    # Engine alerts sync here, app open or closed: broken records
+    # and other real engine events stay loud in the heartbeat until
+    # they resolve. The sync swallows its own problems; this guard
+    # is for the import.
     try:
         alerts = _sync_alerts(farm, now, notifier)
     except Exception as e:
         alerts = {"new": [], "count": 0, "urgent": False, "banner": "",
                   "error": "%s: %s" % (type(e).__name__, e)}
-    counts["exit_alerts_waiting"] = alerts.get("count", 0)
-    counts["exit_alerts_new"] = len(alerts.get("new") or [])
+    counts["engine_alerts_waiting"] = alerts.get("count", 0)
+    counts["engine_alerts_new"] = len(alerts.get("new") or [])
     if alerts.get("urgent"):
         detail = alerts["banner"] + " " + detail
     # Real-money pass (Windows build only): refresh open real
@@ -1471,18 +1508,68 @@ def vm_minute_tail(farm, started, deadline=None, clock=time.time,
                            threading.Event(), history=history)
 
 
+_RECORDS_WAKE = threading.Event()
+_RECORDS_WAKE_KINDS = ("settlement", "grading", "lane_error",
+                       "db_threshold", "records_failure")
+
+
+def _on_program_event(kind, payload):
+    """events.py subscriber: an alert fired in this process
+    wakes the records thread at that moment.
+
+    The keeper's pass is where the history crew and the
+    maintenance workers live; their real trigger is the event
+    (a settlement or grading landed, a lane errored, the
+    database crossed its line), and this wake is how the
+    sleeping thread hears it when it happens instead of at
+    its cadence boundary. The cadence below remains only as
+    the backstop for anything that arrived without an event
+    (including alerts fired by the app process, whose thread
+    this is not)."""
+    if kind in _RECORDS_WAKE_KINDS:
+        _RECORDS_WAKE.set()
+
+
+def _records_wait(stop, seconds):
+    """Wait out a records cadence, waking early on an event.
+
+    Returns True when the watcher is stopping. Slices the wait
+    so the wake flag is seen within a second of the alert."""
+    deadline = time.monotonic() + max(0.0, float(seconds))
+    while True:
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            return bool(stop.is_set())
+        if stop.wait(min(remaining, 1.0)):
+            return True
+        if _RECORDS_WAKE.is_set():
+            _RECORDS_WAKE.clear()
+            return False
+
+
 def _records_loop(data, stop, interval=RECORDS_SECONDS,
                   initial=RECORDS_FIRST_SECONDS, runner=None):
     """The Records Keeper, beside the minute check, never in it.
 
     Its own thread and its own Farm -- a separate database
     connection and lock, so a keeper pass cannot hold the poll's
-    lock for a second -- on a three-minute cadence with the bounded
-    pass records.py owns (row and time budget, one short commit a
-    trade, cross-process lock, verified backup before dedupe). A
-    failed pass is said plainly and tried again next cadence; it
-    never kills the watcher and never touches a trade."""
-    if stop.wait(initial):
+    lock for a second -- with the bounded pass records.py owns
+    (row and time budget, one short commit a trade, cross-process
+    lock, verified backup before dedupe). The pass runs when its
+    work arrives: an in-process alert wakes this loop at once
+    (see _on_program_event); the three-minute cadence is the
+    named backstop, not the trigger. A failed pass is said
+    plainly and tried again next cadence; it never kills the
+    watcher and never touches a trade."""
+    try:
+        if __package__:
+            from . import events as _events
+        else:
+            from agent_farm import events as _events
+        _events.subscribe(_on_program_event)
+    except Exception:
+        pass
+    if _records_wait(stop, initial):
         return
     farm = None
     try:
@@ -1507,7 +1594,7 @@ def _records_loop(data, stop, interval=RECORDS_SECONDS,
                       "(%s: %s). Everything saved stays saved and "
                       "the next pass tries again."
                       % (type(e).__name__, e), flush=True)
-            if stop.wait(interval):
+            if _records_wait(stop, interval):
                 break
     finally:
         if farm is not None:

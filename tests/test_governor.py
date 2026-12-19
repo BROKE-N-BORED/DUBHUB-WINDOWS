@@ -46,6 +46,12 @@ class GovernorTests(unittest.TestCase):
         self.farm = Farm(Path(self.tmp.name) / "data")
         self.addCleanup(self.farm.close)
         self.now = time.time()
+        # The $1,000 whole these tests measure drawdown against,
+        # recorded the way a real farm's money setup records it.
+        # (The governor's old invented-1000 fallback is gone --
+        # v2.4.2; an unrecorded allowance now skips the governor
+        # with a records_failure alert instead.)
+        self.farm.set_setting("dyn_allowance", "1000")
 
     def test_fraction_floor_with_no_record(self):
         out = G.evaluate(self.farm, "kalshi", self.now)
@@ -60,6 +66,48 @@ class GovernorTests(unittest.TestCase):
                             "lane='kalshi'")
         self.assertIsNotNone(row)
         self.assertEqual(row["fraction"], 0.10)
+
+    def test_missing_allowance_skips_with_alert_no_invented_number(self):
+        # A farm whose money setup never recorded an allowance
+        # and whose ledger states no whole: the governor must
+        # SKIP (fraction 0, reason recorded) and fire a
+        # records_failure alert -- never judge against the old
+        # invented $1,000 fallback (removed in v2.4.2).
+        import json as _json
+        tmp2 = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp2.cleanup)
+        farm2 = Farm(Path(tmp2.name) / "data")
+        self.addCleanup(farm2.close)
+        out = G.evaluate(farm2, "kalshi", self.now)
+        self.assertTrue(out["blocked"])
+        self.assertEqual(out["fraction"], 0.0)
+        self.assertIn("Governor skipped", out["reason"])
+        from agent_farm import architecture as arch
+        arch.ensure_schema(farm2)
+        hits = []
+        for r in farm2.q("SELECT * FROM process_events ORDER BY id"):
+            if r["decision"] != "alert":
+                continue
+            try:
+                body = _json.loads(r["payload"] or "{}")
+            except Exception:
+                body = {}
+            if body.get("kind") == "records_failure":
+                hits.append(r)
+        self.assertEqual(len(hits), 1, hits)
+        # A second evaluation does not re-alert (transition only).
+        G.evaluate(farm2, "kalshi", self.now)
+        n = 0
+        for r in farm2.q("SELECT * FROM process_events ORDER BY id"):
+            if r["decision"] != "alert":
+                continue
+            try:
+                body = _json.loads(r["payload"] or "{}")
+            except Exception:
+                body = {}
+            if body.get("kind") == "records_failure":
+                n += 1
+        self.assertEqual(n, 1)
 
     def test_fraction_rises_when_model_beats_market(self):
         # Model said 80% and was right 80 of 100 times (miss 0.16);

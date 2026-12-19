@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "agent-farm"
-version = "2.4.1"
+version = "2.4.2"
 description = "DUBHUB: one coordinator, a hive, fake-money trading test and real file work."
 requires-python = ">=3.10"
 # Core, never optional: a GUI app without its toolkit dies silently.

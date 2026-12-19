@@ -239,9 +239,8 @@ class Monitor(Case):
                       [r["role"] for r in self.p.role_records(pid)])
 
     def test_exit_on_its_own_loss_and_profit(self):
-        # Joshua selected auto-kill for the lane; unchosen asks
-        # first and sells nothing (the integration tests own that).
-        self.farm.trading.set_exit_permission("lane", "kalshi", "auto")
+        # Planned exits execute on the trade's own plan; there
+        # is no permission left to select (v2.4.2 merge).
         pid = self.open_pick()
         self.monitor(pid, [[0.20, 500]], [[0.75, 500]], 0.25)
         row = self.pick(pid)
@@ -261,7 +260,6 @@ class Monitor(Case):
         self.assertAlmostEqual(row["vault"], 21.7075 * 0.25, places=4)
 
     def test_part_exit_then_grade_only_what_is_left(self):
-        self.farm.trading.set_exit_permission("lane", "kalshi", "auto")
         pid = self.open_pick()
         self.monitor(pid, [[0.65, 30]], [[0.32, 500]], 0.68)
         row = self.pick(pid)
@@ -278,7 +276,6 @@ class Monitor(Case):
         self.assertEqual(roles[-2:], ["Grader", "Memory/Dreaming"])
 
     def test_no_buyer_cannot_get_out_yet(self):
-        self.farm.trading.set_exit_permission("lane", "kalshi", "auto")
         pid = self.open_pick()
         out = self.monitor(pid, [], [[0.75, 500]], 0.25, prob=0.20)
         self.assertEqual(out, [(pid, "EXIT")])

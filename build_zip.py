@@ -35,4 +35,4 @@ def build(out):
     print("Checksum (SHA-256): %s\nSaved beside the zip: %s" % (digest, sidecar))
     return out
 if __name__ == "__main__":
-    print(build(sys.argv[1] if len(sys.argv) > 1 else HERE / "DUBHUB-v2.4.1.zip"))
+    print(build(sys.argv[1] if len(sys.argv) > 1 else HERE / "DUBHUB-v2.4.2.zip"))

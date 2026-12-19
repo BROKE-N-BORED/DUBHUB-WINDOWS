@@ -172,7 +172,11 @@ class Keepers(Case):
         self.k.watcher_heartbeat(self.now)
         self.assertIsNotNone(self.farm.one(
             "SELECT * FROM lane_heartbeat WHERE lane='watcher'"))
-        self.assertIn("not set", self.k.maintenance(self.now)["text"])
+        # Maintenance is the records crew's storage pass now; the
+        # old "retention is not set" wording went with the retired
+        # person-set settings (see records.py maintenance()).
+        self.assertIn("Storage pass",
+                      self.k.maintenance(self.now)["text"])
         mark_trade_dirty(self.farm.db, pid, "test", self.now)
         self.farm.db.commit()
         self.assertEqual(self.k.sync_trade_records(self.now)["left"], 0)

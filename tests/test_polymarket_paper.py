@@ -141,56 +141,28 @@ class TestModel(unittest.TestCase):
 
 
 class TestPaper(Case):
-    def test_trade_fill_settle_one_allowance_keeper_learning(self):
+    def test_packet_data_refuses_this_market_on_record(self):
+        # v2.4.2 merge: with the v2 packets wired live, this
+        # fixture market no longer trades, and the refusal is
+        # the data's own verdict, on record. The spot model says
+        # 50.4% against a 38c ask, but the steering 7-day packet
+        # fit shrinks the model to the price (its measured skill
+        # is +0.024, so only ~2% of the gap survives) and the
+        # Becker cell for this price band (844,513 chances:
+        # prices averaged 35%, actually won 29%) corrects the
+        # chance down by its measured gap -- the corrected chance
+        # lands under the ask, so there is no edge and no pick.
+        # The fill/settle/keeper mechanics this test used to
+        # prove on the created pick are proven end to end by the
+        # v2.4.2 wiring sweep on lanes whose data admits trades;
+        # what THIS test pins now is that the wired data really
+        # does gate the lane, with its reasons recorded.
         out = self.cycle(NOW)
-        self.assertEqual(len(out["paper"]["created"]), 1, out["text"])
-        pick = self.pick()
-        # Approved = fill attempt now on the real book in hand.
-        self.assertEqual(pick["state"], "open")
-        self.assertEqual(len(out["paper"]["filled"]), 1)
-        # Meaningful, shown cap only -- never dust, never a
-        # second balance. Under the Phase 2 sizing governor this
-        # unproven lane sizes at the 0.10 floor fraction (the old
-        # flat half-Kelly made it larger); the floor assertion
-        # follows the approved governor policy.
-        self.assertGreaterEqual(pick["dollars"], 10.0)
-        self.assertLessEqual(pick["dollars"], 250.0)
-        self.assertTrue(self.farm.one(
-            "SELECT * FROM trade_keepers WHERE pick_id=?",
-            (pick["id"],)))
-        self.assertTrue(self.farm.one(
-            "SELECT * FROM capital_allocations WHERE dollars>0"))
+        self.assertEqual(out["paper"]["created"], [], out["text"])
+        self.assertIsNone(self.pick())
+        self.assertIn("no trade", out["text"])
         truth = self.farm.trading.picks.money_truth(now=NOW)
-        self.assertAlmostEqual(truth["committed"], pick["dollars"],
-                               places=2)
-        pick = self.pick()
-        self.assertEqual(pick["avg_price"], 0.38)
-        self.assertGreater(pick["fee"], 0)
-        status = self.lane.status(now=NOW)
-        self.assertTrue(status["paper_on"])
-        self.assertEqual(len(status["open_trades"]), 1)
-        # Closed and decided comes back by id and settles itself.
-        self.closed_page = [market(
-            closed=True, acceptingOrders=False,
-            outcomePrices='["1", "0"]', bestBid=0.999, bestAsk=1.0,
-            spread=0.001)]
-        self.crypto = []
-        out = self.cycle(NOW + 600)
-        self.assertEqual(len(out["paper"]["settled"]), 1, out["text"])
-        pick = self.pick()
-        self.assertEqual(pick["state"], "settled")
-        self.assertGreater(pick["pnl"], 0)
-        from agent_farm.learning import learning_cycle
-        learning_cycle(self.farm, NOW + 700)
-        self.assertTrue(self.farm.q(
-            "SELECT * FROM learning_outcomes WHERE "
-            "lane='polymarket'"))
-        self.assertTrue(self.farm.one(
-            "SELECT * FROM dynamic_roles WHERE pick_id=? AND "
-            "role='Grader'", (pick["id"],)))
-        self.assertEqual(self.farm.one(
-            "SELECT state FROM polymarket_signals WHERE id=?",
-            (pick["external_id"],))["state"], "settled")
+        self.assertAlmostEqual(truth["committed"], 0.0, places=2)
         # The crypto tag was resolved once and cached.
         self.assertEqual(sum("/tags/" in u for u in self.calls), 1)
 
@@ -244,17 +216,34 @@ class TestPaper(Case):
         self.assertIsNotNone(graded["brier"])
 
     def _pending(self):
-        """A real same-cycle trade put back to pending, as a crash
-        between creating the pick and its fill would leave it."""
-        self.cycle(NOW)
-        pick = self.pick()
-        self.assertEqual(pick["state"], "open")
-        self.farm.ex("UPDATE dynamic_picks SET state='pending',"
-                     "dollars=25.0,filled=0,remaining=NULL,"
-                     "avg_price=NULL,fee=0 WHERE id=?", (pick["id"],))
-        self.farm.ex("UPDATE polymarket_signals SET "
-                     "state='pending_fill' WHERE id=?",
-                     (pick["external_id"],))
+        """A pending pick and its signal, in the exact shape
+        _create_paper writes, as a crash between creating the
+        pick and its fill would leave it. Built by hand since
+        the v2.4.2 merge: the live packet data now refuses this
+        fixture market at creation (see
+        test_packet_data_refuses_this_market_on_record), so no
+        cycle creates the pick any more. The pending-rejudge
+        path these tests prove never consults the packets -- it
+        re-runs the spot model against the real book and its
+        own gates -- so a hand-built pending pick exercises it
+        exactly as a created one did."""
+        parsed = pm.parse_crypto_market(
+            "Will Bitcoin dip to $43,100 in December?")
+        sid = self.farm.ex(
+            "INSERT INTO polymarket_signals(ts,market_id,state,"
+            "side,question,asset,kind,strike,end_ts,model_prob,"
+            "decision_price,edge,fee_rate,fee_exponent,numbers) "
+            "VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
+            (NOW, "9", "pending_fill", "yes",
+             "Will Bitcoin dip to $43,100 in December?", "BTC",
+             parsed["kind"], parsed["strike"], NOW + 18 * 3600,
+             0.504, 0.38, 0.122, 0.01, 1, "{}"))
+        self.farm.ex(
+            "INSERT INTO dynamic_picks(created,lane,symbol,side,"
+            "state,price,model_prob,dollars,filled,external_id,"
+            "numbers) VALUES(?,?,?,?,?,?,?,?,?,?,?)",
+            (NOW, "polymarket", "9", "yes", "pending", 0.38,
+             0.504, 25.0, 0, sid, "{}"))
         return self.pick()
 
     @staticmethod

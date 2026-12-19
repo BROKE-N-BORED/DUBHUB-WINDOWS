@@ -1,6 +1,7 @@
-"""v1.8 integration hooks: history between minutes, alert keeper,
+"""v1.8 integration hooks: history between minutes,
 the coin minute's real deadline, a cancelled pick judged again on
-the same fresh book, and the window's keeper pass.
+the same fresh book, and the window's keeper pass. (The alert
+keeper tests went with the exit-alert apparatus in v2.4.2.)
 
 Fake clocks and counted fakes only; no network anywhere.
 """
@@ -16,11 +17,9 @@ sys.path.insert(0, str(Path(__file__).parent.parent))
 sys.path.insert(0, str(Path(__file__).parent))
 from tests.proof_fixture import qualify_test_strategies
 from agent_farm import watcher
-from agent_farm.alerts import sync_exit_alerts
 from agent_farm.core import Farm
 from agent_farm.records import RecordsKeeper
 from agent_farm.trading import PRIORITY_CADENCE
-from test_alerts_daily import Base as AlertBase
 from test_continuous_coins import NOW as COIN_NOW, ContinuousCase
 from test_v18_kalshi import NOW, Case as KalshiCase, market
 
@@ -96,29 +95,6 @@ class HistoryBetweenMinutes(unittest.TestCase):
                 errors=[], snapshot=None)
         self.loop()
         self.assertEqual(self.history, [])
-
-
-class AlertKeeper(AlertBase):
-    def test_alert_once_in_the_trades_own_keeper(self):
-        pid = self.pick()
-        first = self.ask(pid)
-        for minute in range(4):
-            sync_exit_alerts(self.farm, self.now + minute * 60,
-                             self.notifier)
-        kept = RecordsKeeper(self.farm).trade_record(pid)
-        alerts = [e for e in kept["entries"] if e["kind"] == "alert"]
-        self.assertEqual(len(alerts), 1)          # no duplicate spam
-        self.assertEqual(alerts[0]["payload"]["approval_id"],
-                         first["approval_id"])
-        self.assertEqual(alerts[0]["payload"]["id"],
-                         first["approval_id"])
-        self.assertIn("Nothing was sold", alerts[0]["summary"])
-        # The role line the keeper sync carries is there beside it,
-        # a different kind, and the main keeper has the trade indexed.
-        self.assertTrue(any(e["kind"] == "role"
-                            and "One alert made" in e["summary"]
-                            for e in kept["entries"]))
-        self.assertIsNotNone(kept["index"])
 
 
 class CoinMinuteBudget(ContinuousCase):

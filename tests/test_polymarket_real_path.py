@@ -20,6 +20,23 @@ from test_polymarket_paper import Case, NOW, market
 
 
 class RealPath(Case):
+    def setUp(self):
+        super().setUp()
+        # These tests prove the per-pick crew and the Exit
+        # Manager. Since the v2.4.2 merge the wired packet data
+        # refuses the shared fixture market at the chance layer
+        # (pinned in test_polymarket_paper), so no cycle would
+        # ever reach the crew here. The fixture farm's packet
+        # rows for this lane are cleared to isolate the crew --
+        # the same isolation the refusal test below applies to
+        # Risk's allocator.
+        from agent_farm import packets as _packets
+        _packets.ensure_packets(self.farm)
+        self.farm.ex("DELETE FROM calibration_fits WHERE "
+                     "lane='polymarket'")
+        self.farm.ex("DELETE FROM base_rates WHERE "
+                     "lane='polymarket'")
+
     def test_crew_gates_plan_and_keeper_on_a_new_pick(self):
         out = self.cycle(NOW)
         self.assertEqual(len(out["paper"]["created"]), 1, out["text"])

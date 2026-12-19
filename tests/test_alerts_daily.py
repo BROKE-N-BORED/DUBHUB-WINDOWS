@@ -1,8 +1,14 @@
-"""v1.8 slice: one Ask-me-first alert per exit, and the daily report.
+"""Engine alerts and the daily report.
 
-No network, no real desktop: notifiers are counters, the recording
-poll is a stub that pauses a trade the way the real check does, and
-the window test turns desktop bubbles off by name.
+The Ask-me-first exit-alert apparatus this file used to prove was
+removed in the v2.4.2 merge (planned sells execute on the trade's
+own plan; the only manual close is his Kill button). What stays
+proved here: the desktop notifier's manners, the live engine-alert
+sync the watcher carries in its heartbeat (broken records stay
+loud), and the daily report.
+
+No network, no real desktop: notifiers are counters and the
+recording poll is a stub.
 """
 import json
 import os
@@ -16,11 +22,9 @@ from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).parent.parent))
 from agent_farm import watcher
-from agent_farm.alerts import (desktop_notify, sync_exit_alerts,
-                               urgent_exit_state)
+from agent_farm.alerts import desktop_notify, engine_alerts
 from agent_farm.core import Farm
 from agent_farm.daily_report import daily_report
-from agent_farm.plain import plain_summary
 
 LIMITS = {"allowance": "1000", "per_trade": "50", "exposure": "200",
           "trade_loss_pct": "35", "profit_pct": "40",
@@ -64,105 +68,7 @@ class Base(unittest.TestCase):
              25, json.dumps(numbers), fill_ts, outcome_ts, external,
              "PAUSE" if state == "open" else "DONE"))
 
-    def ask(self, pick_id, now=None, reason="This trade lost enough "
-            "under its own plan."):
-        out = self.farm.trading.request_exit_approval(
-            "kalshi-pick:%s" % pick_id, "kalshi", "kalshi-15m",
-            reason=reason, label="KXBTC15M-1 yes",
-            now=self.now if now is None else now)
-        return dict(out, action="ask")
-
-
 class Alerts(Base):
-    def test_one_alert_per_episode_no_spam_and_on_the_record(self):
-        pid = self.pick()
-        first = self.ask(pid)
-        self.assertEqual(first["action"], "ask")
-        for minute in range(5):
-            # The plan keeps saying exit every minute; the approval
-            # and the alert both stay the one already made.
-            self.ask(pid, self.now + minute * 60)
-            out = sync_exit_alerts(self.farm, self.now + minute * 60,
-                                   self.notifier)
-        self.assertEqual(len(self.calls), 1)
-        self.assertIn("Nothing was sold", self.calls[0][1])
-        rows = self.farm.q("SELECT * FROM trade_exit_alerts")
-        self.assertEqual(len(rows), 1)
-        self.assertEqual((rows[0]["approval_id"], rows[0]["pick_id"],
-                          rows[0]["notification"]),
-                         (first["approval_id"], pid, "sent"))
-        self.assertTrue(out["urgent"] and out["count"] == 1)
-        self.assertEqual(out["new"], [])
-        roles = self.farm.q("SELECT * FROM dynamic_roles "
-                            "WHERE pick_id=? AND verdict='alert'", (pid,))
-        self.assertEqual(len(roles), 1)
-        self.assertEqual(roles[0]["role"], "Exit Manager")
-        self.assertEqual(json.loads(roles[0]["numbers"])["approval_id"],
-                         first["approval_id"])
-        self.assertEqual(len(self.farm.q(
-            "SELECT * FROM trading_audit WHERE kind='exit_alert'")), 1)
-        # A second process on the same record alerts nobody again.
-        again = Farm(self.dir)
-        try:
-            sync_exit_alerts(again, self.now + 600, self.notifier)
-        finally:
-            again.close()
-        self.assertEqual(len(self.calls), 1)
-
-    def test_resolved_episode_then_a_new_exit_alerts_again(self):
-        pid = self.pick()
-        self.ask(pid)
-        sync_exit_alerts(self.farm, self.now, self.notifier)
-        self.farm.trading.resolve_exit_approvals(
-            "kalshi-pick:%s" % pid, "Finished by itself.")
-        out = sync_exit_alerts(self.farm, self.now + 60, self.notifier)
-        self.assertFalse(out["urgent"])
-        self.assertIsNotNone(self.farm.one(
-            "SELECT resolved_ts FROM trade_exit_alerts")["resolved_ts"])
-        second = self.ask(pid, self.now + 120,
-                          "The pick stopped looking profitable.")
-        sync_exit_alerts(self.farm, self.now + 120, self.notifier)
-        sync_exit_alerts(self.farm, self.now + 180, self.notifier)
-        self.assertEqual(len(self.calls), 2)
-        rows = self.farm.q("SELECT * FROM trade_exit_alerts ORDER BY id")
-        self.assertEqual([r["approval_id"] for r in rows][1],
-                         second["approval_id"])
-        self.assertIsNone(rows[1]["resolved_ts"])
-
-    def test_two_trades_one_banner_and_a_coin_pick_is_found(self):
-        self.ask(self.pick())
-        cid = self.farm.ex(
-            "INSERT INTO spot_campaigns(book,product,strategy,state,"
-            "start_money,cash,vault,fees,started,params,lots) "
-            "VALUES('spot','ETH-USD','grid','ACTIVE',100,90,0,0,?,"
-            "'{}','[]')", (self.now,))
-        coin = self.pick(lane="coins", symbol="ETH-USD", external=cid,
-                         seconds=86400)
-        self.farm.trading.request_exit_approval(
-            "coins-campaign:%s" % cid, "coins", reason="Goal hit.",
-            label="ETH-USD", now=self.now)
-        out = sync_exit_alerts(self.farm, self.now, self.notifier)
-        self.assertEqual((out["count"], len(self.calls)), (2, 2))
-        self.assertIn("1 more fake trade needs you too", out["banner"])
-        self.assertEqual(self.farm.one(
-            "SELECT pick_id FROM trade_exit_alerts WHERE trade=?",
-            ("coins-campaign:%s" % cid,))["pick_id"], coin)
-
-    def test_notification_unavailable_or_broken_never_fails(self):
-        self.assertEqual(desktop_notify("t", "b", which=lambda n: None)
-                         ["status"], "unavailable")
-        pid = self.pick(); self.ask(pid)
-        def broken(title, body):
-            raise RuntimeError("no desktop")
-        out = sync_exit_alerts(self.farm, self.now, broken)
-        self.assertTrue(out["urgent"])           # banner does not care
-        self.assertEqual(self.farm.one(
-            "SELECT notification FROM trade_exit_alerts")
-            ["notification"], "failed")
-        # And it is still one alert, not a retry every minute.
-        sync_exit_alerts(self.farm, self.now + 60, self.notifier)
-        self.assertEqual(self.calls, [])
-
     def test_notify_send_is_an_argument_list_and_bounded(self):
         seen = {}
         def runner(cmd, **kw):
@@ -180,57 +86,43 @@ class Alerts(Base):
         self.assertLessEqual(len(seen["cmd"][-1]), 400)
         self.assertIn("--urgency=critical", seen["cmd"])
 
-    def test_urgent_first_screen_even_under_emergency_stop(self):
-        self.farm.trading.picks.save_settings(LIMITS)
-        self.farm.trading.picks.set_enabled(True)
-        self.farm.set_setting("trading_recording", "1")
-        pid = self.pick()
-        self.assertFalse(plain_summary(self.farm, self.now)["urgent"])
-        self.ask(pid)
-        self.farm.set_setting("farm_stopped", "1")
-        s = plain_summary(self.farm, self.now)
-        self.assertEqual(s["running"], "Needs you now")
-        self.assertIn("Nothing was sold", s["doing"])
-        self.assertEqual((s["action_key"], s["action_button"]),
-                         ("exit_approval", "Decide now"))
-        self.assertTrue(s["urgent"] and s["stopped"])
-        # Reading the summary made no alert and sent nothing.
-        self.assertEqual(urgent_exit_state(self.farm)["count"], 1)
-        self.assertEqual(self.farm.q(
-            "SELECT name FROM sqlite_master "
-            "WHERE name='trade_exit_alerts'"), [])
+    def test_desktop_notify_unavailable_is_plain(self):
+        self.assertEqual(desktop_notify("t", "b", which=lambda n: None)
+                         ["status"], "unavailable")
 
-    def test_watcher_alerts_once_with_the_app_closed(self):
-        pid = self.pick()
-        self.farm.set_setting("trading_recording", "1")
-        polls = []
-        def poll(now=None):
-            polls.append(now)
-            self.ask(pid, now)      # what the real check does
-            return types.SimpleNamespace(skipped="", errors=[],
-                                         snapshot={"ts": now})
-        self.farm.trading.recording_poll = poll
-        r = watcher.watcher_cycle(self.farm, self.now, self.notifier)
-        self.assertTrue(r["ok"] and r["alerts"]["urgent"])
-        self.assertTrue(r["detail"].startswith("NEEDS YOU NOW"))
-        r = watcher.watcher_cycle(self.farm, self.now + 60, self.notifier)
-        self.assertEqual((len(polls), len(self.calls)), (2, 1))
-        self.assertEqual(r["counts"]["exit_alerts_waiting"], 1)
-        self.assertEqual(r["counts"]["exit_alerts_new"], 0)
-        beat = self.farm.one("SELECT * FROM lane_heartbeat "
-                             "WHERE lane='watcher'")
-        self.assertIn("NEEDS YOU NOW", beat["detail"])
-
-    def test_watcher_survives_a_broken_desktop(self):
-        pid = self.pick(); self.ask(pid)
-        self.farm.set_setting("trading_recording", "1")
+    def _stub_poll(self):
         self.farm.trading.recording_poll = lambda now=None: \
             types.SimpleNamespace(skipped="", errors=[],
                                   snapshot={"ts": now})
-        r = watcher.watcher_cycle(
-            self.farm, self.now,
-            lambda t, b: (_ for _ in ()).throw(OSError("no bus")))
-        self.assertTrue(r["ok"] and r["alerts"]["urgent"])
+
+    def test_watcher_carries_engine_alerts_in_its_heartbeat(self):
+        # v2.4.2 merge: what the watcher syncs is the live
+        # engine-alert system. A broken records chain is loud in
+        # the heartbeat until it resolves; nothing else is
+        # invented.
+        self._stub_poll()
+        self.farm.trading.audit("check", "saved", {}, ts=self.now)
+        self.farm.ex("UPDATE trading_audit SET payload=? "
+                     "WHERE id=(SELECT MIN(id) FROM trading_audit)",
+                     (json.dumps({"tampered": True}),))
+        with mock.patch.dict(
+                os.environ, {"AGENT_FARM_DISABLE_NOTIFICATIONS": "1"}):
+            r = watcher.watcher_cycle(self.farm, self.now, self.notifier)
+        self.assertTrue(r["ok"])
+        self.assertTrue(r["alerts"]["urgent"])
+        self.assertEqual(r["counts"]["engine_alerts_waiting"], 1)
+        self.assertEqual(len(engine_alerts(self.farm)), 1)
+        self.assertEqual(engine_alerts(self.farm)[0]["kind"],
+                         "broken_records")
+
+    def test_watcher_with_nothing_wrong_alerts_nothing(self):
+        self._stub_poll()
+        with mock.patch.dict(
+                os.environ, {"AGENT_FARM_DISABLE_NOTIFICATIONS": "1"}):
+            r = watcher.watcher_cycle(self.farm, self.now, self.notifier)
+        self.assertTrue(r["ok"])
+        self.assertFalse(r["alerts"]["urgent"])
+        self.assertEqual(r["counts"]["engine_alerts_waiting"], 0)
 
 
 class Daily(Base):
@@ -358,54 +250,6 @@ class Daily(Base):
         self.assertEqual(r["best_lane"]["key"], "coins")
         self.assertIn("lost the least", r["best_text"])
         self.assertIn("gap ledger keeps them", r["text"])
-
-
-@unittest.skipUnless(os.environ.get("AGENT_FARM_QT_TESTS") == "1", "Qt env")
-class WindowAlerts(Base):
-    def test_banner_decision_path_and_report_button(self):
-        os.environ["AGENT_FARM_DISABLE_NOTIFICATIONS"] = "1"
-        from PySide6.QtWidgets import QApplication
-        app = QApplication.instance() or QApplication([])
-        from agent_farm.app import STYLE, Window
-        app.setStyleSheet(STYLE)
-        self.farm.trading.picks.save_settings(LIMITS)
-        self.farm.trading.picks.set_enabled(True)
-        pid = self.pick()
-        approval = self.ask(pid)["approval_id"]
-        w = Window(self.farm)       # recording off: no price check
-        w.resize(1366, 768); w.show(); app.processEvents()
-        try:
-            self.assertTrue(w.urgent_frame.isVisible())
-            self.assertIn("NEEDS YOU NOW", w.urgent_label.text())
-            self.assertEqual(w.plain_running.text(), "Needs you now")
-            self.assertEqual(w.guide_next_btn.text(), "Decide now")
-            self.assertEqual(len(self.farm.q(
-                "SELECT * FROM trade_exit_alerts")), 1)
-            w.refresh_all(); app.processEvents()   # still one
-            self.assertEqual(len(self.farm.q(
-                "SELECT * FROM trade_exit_alerts")), 1)
-            d = w._exit_decision_dialog()
-            self.assertIn(approval, d.kill_buttons)
-            self.assertEqual(d.later_btn.text(),
-                             "Not now — leave it paused")
-            d.close()
-            # Approve and Reject both route to the decision, never to
-            # the ordinary path, and the approval stays waiting.
-            seen = []
-            w._show_exit_decisions = lambda i=None: seen.append(i)
-            w._table_id = lambda table: approval
-            w.approve_picked(); w.reject_picked()
-            self.assertEqual(seen, [approval, approval])
-            self.assertEqual(self.farm.one(
-                "SELECT status FROM approvals WHERE id=?", (approval,))
-                ["status"], "waiting")
-            self.assertEqual(w.daily_btn.text(), "Today's report")
-            report = w._daily_report_dialog()
-            self.assertIn("MADE OR LOST, LANE BY LANE",
-                          report.report_text.toPlainText())
-            report.close()
-        finally:
-            w.close()
 
 
 if __name__ == "__main__":

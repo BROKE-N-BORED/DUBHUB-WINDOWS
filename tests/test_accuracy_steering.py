@@ -173,7 +173,19 @@ class PlatformIsolation(unittest.TestCase):
         self.assertEqual(kal["prob"], 0.16)
         self.assertNotEqual(poly.get("steering", {})
                             .get("verdict"), "pulled")
-        self.assertGreater(poly["prob"], 0.16)
+        # v2.4.2 merge: with the v2 packets wired live, the
+        # packet layer also speaks for Polymarket here -- the
+        # steering 7-day fit and a negative Becker cell (prices
+        # in its band ran ahead of what actually happened) both
+        # correct the number, each on its own record in the band
+        # dict. The isolation this test exists for is the
+        # own-record verdict above: Polymarket's gap is kept,
+        # Kalshi's pull does not touch it. Under the v1 packets
+        # this asserted prob > 0.16; that was a property of the
+        # v1 data, not of the isolation.
+        self.assertIn("packet_negative", poly)
+        self.assertLess(poly["prob"], 0.16)
+        self.assertIn("gap kept", poly["plain"])
 
 
 class Tracking(unittest.TestCase):
@@ -265,7 +277,23 @@ class ThinRecordChangesNothing(unittest.TestCase):
                                   price=0.16, side="yes",
                                   before=now)
         self.assertNotIn("steering", band)
-        self.assertEqual(band["prob"], 0.26)
+        # Steering needs the lane's own graded record, and
+        # there is none -- that is this test's subject, and it
+        # still holds.  The one thing that DOES move the
+        # number is the shipped packet record: the real cell
+        # this price falls in (123 real chances, won 12.2%
+        # against 14.7c average prices) is negative evidence,
+        # and since 2026-12-19 negative packet evidence is
+        # learned from, not gated away (packet_learning.py).
+        # The chance equals the raw number corrected down by
+        # exactly that cell's measured bias, with the record
+        # attached.
+        self.assertIn("packet_negative", band)
+        self.assertEqual(band["prob"],
+                         band["packet_negative"]["prob"])
+        self.assertLess(band["prob"], 0.26)
+        self.assertEqual(band["packet_negative"]["cell"]["n"],
+                         123)
 
 
 if __name__ == "__main__":

@@ -66,6 +66,67 @@ class PacketTests(unittest.TestCase):
         finally:
             tmp.cleanup()
 
+    def test_v2_file_imports_over_v1_and_its_steering_fit_steers(self):
+        # v2.4.2 merge: the v2 packet file is the live one. It
+        # imports as a second versioned pass over v1 (whose cells
+        # stay on file), and a fit whose recorded out-of-sample
+        # verdict beat its baseline steers through the ordinary
+        # correction path.
+        tmp, farm, _p, _now = make(False)
+        try:
+            packets._DATA_PATH = _write_packet(tmp.name, [], [])
+            v2 = {"version": packets.VERSION_V2,
+                  "base_rates": [
+                      {"lane": "polymarket", "band_lo": 0.60,
+                       "band_hi": 0.70, "category": "all",
+                       "horizon": "7d", "vol_tier": "high",
+                       "n": 5000, "wins": 3400, "rate": 0.68,
+                       "price_mean": 0.65, "brier": 0.20,
+                       "source": "fixture-v2"}],
+                  "fits": [
+                      {"lane": "polymarket", "method": "band",
+                       "params": {"cells": [[0.0, 1.0, 0.5]]},
+                       "train_n": 100, "test_n": 50,
+                       "brier_raw": 0.20, "brier_market": 0.20,
+                       "brier_cal": 0.21, "skill": -0.01,
+                       "steers": False, "source": "fixture-v2",
+                       "plain": "did not beat the raw price"},
+                      {"lane": "polymarket", "method": "band",
+                       "params": {"cells": [[0.0, 0.5, 0.40],
+                                            [0.5, 1.0, 0.62]]},
+                       "train_n": 13210, "test_n": 5662,
+                       "brier_raw": 0.0519, "brier_market": None,
+                       "brier_cal": 0.0507, "skill": 0.0242,
+                       "steers": True, "source": "fixture-v2-7d",
+                       "plain": "beat the raw price out-of-sample"}],
+                  "coin_reference": {"months": 60, "source": "v2",
+                                     "from_ts": 1, "to_ts": 2}}
+            with open(os.path.join(tmp.name, packets._DATA_NAME_V2),
+                      "w") as fh:
+                json.dump(v2, fh)
+            self.assertEqual(packets.ensure_packets(farm),
+                             packets.VERSION)
+            cell = packets.base_rate(farm, "polymarket", 0.65,
+                                     category="all", horizon="7d",
+                                     vol_tier="high")
+            self.assertEqual(cell["version"], packets.VERSION_V2)
+            fit = packets.active_fit(farm, "polymarket")
+            self.assertTrue(fit["steers"])
+            self.assertAlmostEqual(fit["skill"], 0.0242)
+            corr = packets.packet_correction(
+                farm, "polymarket", 0.70, market_price=0.70)
+            self.assertIsNotNone(corr)
+            self.assertEqual(packets.coin_reference(farm)["months"],
+                             60)   # v2's reference replaced v1's
+            summary = packets.packets_summary(farm)
+            self.assertEqual(summary["version"], packets.VERSION_V2)
+            # Idempotent: a second pass imports nothing twice.
+            packets.ensure_packets(farm)
+            rows = farm.q("SELECT COUNT(*) AS n FROM base_rates")
+            self.assertEqual(rows[0]["n"], 1)
+        finally:
+            tmp.cleanup()
+
     def test_non_steering_fit_changes_nothing(self):
         tmp, farm, _p, now = make(True)
         try:

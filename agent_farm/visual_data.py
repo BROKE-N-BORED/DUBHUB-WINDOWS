@@ -179,9 +179,24 @@ def _leads(farm, now, stopped):
         if r["state"] == "settled":
             d["finished"] += r["c"]
         d["last_event"] = max(d["last_event"], r["last"] or 0)
-    gaps = _one(farm, "SELECT COUNT(*) c, MAX(ts) last FROM arb_scans")
-    jobs = _one(farm, "SELECT COUNT(*) c, MAX(finished) last "
-                      "FROM hive_jobs")
+    gaps_live = _one(farm, "SELECT COUNT(*) c, MAX(ts) last "
+                           "FROM arb_scans")
+    gaps_arch_max = _archived_param(farm, "archived_max_ts:arb_scans")
+    gaps_last = gaps_live.get("last")
+    if gaps_arch_max is not None:
+        gaps_last = float(gaps_arch_max) if gaps_last is None else \
+            max(gaps_last, float(gaps_arch_max))
+    gaps = {"c": int(gaps_live.get("c") or 0)
+                 + _archived_total(farm, "arb_scans"),
+            "last": gaps_last}
+    jobs_live = _one(farm, "SELECT COUNT(*) c, MAX(finished) last "
+                           "FROM hive_jobs")
+    # The newest finished hive jobs always stay live (the crew
+    # keeps the newest per lead), so MAX(finished) is live truth;
+    # the count adds back what the crew archived.
+    jobs = {"c": int(jobs_live.get("c") or 0)
+                 + _swarm_archived_total(farm, "hive_jobs"),
+            "last": jobs_live.get("last")}
     tasks = _one(farm, "SELECT COUNT(*) c FROM tasks "
                        "WHERE status='done'")
     out = []
@@ -310,23 +325,137 @@ def _leads(farm, now, stopped):
     return out
 
 
+def _archived_total(farm, table):
+    """Rows of one table the records crew has archived, from its
+    rollup counts; zero on a farm the crew has not tended yet."""
+    try:
+        from .records import archived_rows_total
+        return archived_rows_total(farm, table)
+    except Exception:
+        return 0
+
+
+def _swarm_archived_total(farm, table):
+    """Finished swarm/hive rows the records crew archived, from
+    swarm_rollup; zero on a farm the crew has not tended yet."""
+    try:
+        row = _one(farm, "SELECT COALESCE(SUM(n),0) s FROM "
+                         "swarm_rollup WHERE table_name=?",
+                   (table,)) or {}
+        return int(row.get("s") or 0)
+    except Exception:
+        return 0
+
+
+def _archived_param(farm, key):
+    try:
+        row = _one(farm, "SELECT value FROM records_params WHERE "
+                         "param=?", (key,)) or {}
+        return row.get("value")
+    except Exception:
+        return None
+
+
+def _arb_archived(farm):
+    """What the records crew's arb_scans rollup carries: rows by
+    class (coin = product ending -USD, the readers' own split),
+    the best net ever archived, and the newest archived scan."""
+    out = {"rows": 0, "coin": 0, "kalshi": 0, "max_net": None,
+           "max_ts": None, "latest_ts": None, "latest_reason": None}
+    try:
+        for r in _rows(farm, "SELECT class, rows, max_net, max_ts "
+                             "FROM arb_rollup"):
+            out["rows"] += int(r.get("rows") or 0)
+            if r.get("class") in ("coin", "kalshi"):
+                out[r["class"]] = int(r.get("rows") or 0)
+            if r.get("max_net") is not None:
+                out["max_net"] = r["max_net"] if out["max_net"] is None \
+                    else max(out["max_net"], r["max_net"])
+            if r.get("max_ts") is not None:
+                out["max_ts"] = r["max_ts"] if out["max_ts"] is None \
+                    else max(out["max_ts"], r["max_ts"])
+        raw = _archived_param(farm, "archived_latest:arb_scans")
+        if raw:
+            import json as _json
+            latest = _json.loads(raw)
+            out["latest_ts"] = latest.get("ts")
+            out["latest_reason"] = latest.get("reason")
+    except Exception:
+        pass
+    return out
+
+
+def _candidate_archive_totals(farm):
+    """What the records crew's candidate reduction has archived:
+    rows, refused rows, markets and check times that left the live
+    table, so the totals below read the same before and after.
+    All zeros on a farm the crew has not tended yet."""
+    try:
+        sums = _one(farm, "SELECT COALESCE(SUM(rows_archived),0) rows_a, "
+                          "COALESCE(SUM(refused_archived),0) refused_a "
+                          "FROM candidate_rollup") or {}
+        markets = _one(farm, "SELECT COUNT(*) c FROM candidate_rollup "
+                             "WHERE market_id NOT IN (SELECT DISTINCT "
+                             "market_id FROM "
+                             "polymarket_candidate_history)") or {}
+        checks = _one(farm, "SELECT COUNT(*) c FROM candidate_archive_ts "
+                            "WHERE ts NOT IN (SELECT DISTINCT ts FROM "
+                            "polymarket_candidate_history)") or {}
+        return {"rows": int(sums.get("rows_a") or 0),
+                "refused": int(sums.get("refused_a") or 0),
+                "markets": int(markets.get("c") or 0),
+                "checks": int(checks.get("c") or 0)}
+    except Exception:
+        return {"rows": 0, "refused": 0, "markets": 0, "checks": 0}
+
+
+def _snapshot_archive_totals(farm):
+    """Snapshot check times the records crew has archived out of
+    polymarket_snapshots: how many distinct times left the live
+    table, and the newest archived time, so the check count and
+    last-check time below read the same before and after."""
+    try:
+        gone = _one(farm, "SELECT COUNT(*) c FROM records_archive_ts "
+                          "WHERE table_name='polymarket_snapshots' "
+                          "AND ts NOT IN (SELECT DISTINCT ts FROM "
+                          "polymarket_snapshots)") or {}
+        row = _one(farm, "SELECT value FROM records_params WHERE "
+                         "param='archived_max_ts:polymarket_snapshots'") \
+            or {}
+        newest = row.get("value")
+        return {"checks": int(gone.get("c") or 0),
+                "last": float(newest) if newest is not None else None}
+    except Exception:
+        return {"checks": 0, "last": None}
+
+
 def polymarket_counts(farm):
     markets = _one(farm, "SELECT COUNT(*) c FROM polymarket_markets")
     checks = _one(farm, "SELECT COUNT(DISTINCT ts) c, MAX(ts) ts "
                         "FROM polymarket_snapshots")
+    snap_arch = _snapshot_archive_totals(farm)
+    last = checks.get("ts")
+    if snap_arch["last"] is not None:
+        last = snap_arch["last"] if last is None else max(
+            last, snap_arch["last"])
     hist = _one(farm, "SELECT COUNT(*) c, COUNT(DISTINCT market_id) m, "
                       "COUNT(DISTINCT ts) checks, MAX(ts) ts, "
                       "SUM(verdict='refused') refused "
                       "FROM polymarket_candidate_history")
+    arch = _candidate_archive_totals(farm)
     latest = _one(farm, "SELECT COUNT(*) c, SUM(clean) clean, "
                         "SUM(clean=0) skipped FROM polymarket_snapshots "
                         "WHERE ts=(SELECT MAX(ts) FROM polymarket_snapshots)")
     return {"markets": int(markets.get("c") or 0),
-            "checks": int(checks.get("c") or 0), "last": checks.get("ts"),
-            "candidates": int(hist.get("c") or 0),
-            "candidate_markets": int(hist.get("m") or 0),
-            "candidate_checks": int(hist.get("checks") or 0),
-            "candidate_refused": int(hist.get("refused") or 0),
+            "checks": int(checks.get("c") or 0) + snap_arch["checks"],
+            "last": last,
+            "candidates": int(hist.get("c") or 0) + arch["rows"],
+            "candidate_markets": int(hist.get("m") or 0)
+                                 + arch["markets"],
+            "candidate_checks": int(hist.get("checks") or 0)
+                                + arch["checks"],
+            "candidate_refused": int(hist.get("refused") or 0)
+                                 + arch["refused"],
             "latest_markets": int(latest.get("c") or 0),
             "latest_clean": int(latest.get("clean") or 0),
             "latest_skipped": int(latest.get("skipped") or 0),
@@ -347,6 +476,26 @@ def _refused(farm):
         rows.append({"lane": "polymarket", "state": "refused",
                      "reason": r.get("reason"), "created": r.get("created"),
                      "c": r.get("c")})
+    # Refusals the records crew archived with the superseded
+    # candidate judgements ride in candidate_rollup_reason, so a
+    # reason's count and latest time read the same after archiving.
+    try:
+        for r in _rows(farm, "SELECT reason, n, max_ts FROM "
+                             "candidate_rollup_reason"):
+            hit = next((x for x in rows
+                        if x.get("lane") == "polymarket"
+                        and x.get("reason") == r.get("reason")), None)
+            if hit:
+                hit["c"] = int(hit.get("c") or 0) + int(r.get("n") or 0)
+                hit["created"] = max(hit.get("created") or 0,
+                                     r.get("max_ts") or 0)
+            else:
+                rows.append({"lane": "polymarket", "state": "refused",
+                             "reason": r.get("reason"),
+                             "created": r.get("max_ts"),
+                             "c": int(r.get("n") or 0)})
+    except Exception:
+        pass
     rows.sort(key=lambda r: -(r.get("created") or 0))
     groups = {}
     by_lane = {}
@@ -400,7 +549,12 @@ def _refused(farm):
     scans=_one(farm,"SELECT COUNT(*) c FROM arb_scans")
     arb=_one(farm,"SELECT COUNT(*) c FROM arb_trades")
     latest=_one(farm,"SELECT reason,ts FROM arb_scans ORDER BY id DESC LIMIT 1")
-    gap_passed=max(0,int(scans.get("c") or 0)-int(arb.get("c") or 0))
+    arch=_arb_archived(farm)
+    if arch["latest_ts"] is not None and (latest.get("ts") is None
+            or arch["latest_ts"] >= (latest.get("ts") or 0)):
+        latest={"reason": arch["latest_reason"], "ts": arch["latest_ts"]}
+    gap_passed=max(0,int(scans.get("c") or 0)+arch["rows"]
+                   -int(arb.get("c") or 0))
     lanes["gaps"]={"total":gap_passed,"passed":gap_passed,"could_not_buy":0,"groups":[{"name":"Gap did not clear both fees","count":gap_passed,"latest":latest.get("ts"),"example":_clean(latest.get("reason"),190)}] if gap_passed else []}
     return {"total": sum(int(r.get("c") or 1) for r in rows),
             "passed": sum(int(r.get("c") or 1) for r in rows
@@ -422,6 +576,15 @@ def _gaps(farm):
     """
     agg = _one(farm, "SELECT COUNT(*) c, MAX(net) best, MAX(ts) last "
                      "FROM arb_scans")
+    arch = _arb_archived(farm)
+    agg_best = agg.get("best")
+    if arch["max_net"] is not None:
+        agg_best = arch["max_net"] if agg_best is None else max(
+            agg_best, arch["max_net"])
+    agg_last = agg.get("last")
+    if arch["max_ts"] is not None:
+        agg_last = arch["max_ts"] if agg_last is None else max(
+            agg_last, arch["max_ts"])
     trades = _one(farm, "SELECT COUNT(*) c FROM arb_trades")
 
     def batch(where):
@@ -435,15 +598,18 @@ def _gaps(farm):
 
     coin = batch("product LIKE '%-USD'")
     kalshi = batch("product NOT LIKE '%-USD'")
-    out = {"scans": int(agg.get("c") or 0), "best": agg.get("best"),
-           "best_recent": None, "last": agg.get("last"),
+    out = {"scans": int(agg.get("c") or 0) + arch["rows"],
+           "best": agg_best,
+           "best_recent": None, "last": agg_last,
            "trades": int(trades.get("c") or 0),
            "coin_scans": int(_one(
                farm, "SELECT COUNT(*) c FROM arb_scans WHERE "
-                     "product LIKE '%-USD'").get("c") or 0),
+                     "product LIKE '%-USD'").get("c") or 0)
+               + arch["coin"],
            "kalshi_scans": int(_one(
                farm, "SELECT COUNT(*) c FROM arb_scans WHERE "
-                     "product NOT LIKE '%-USD'").get("c") or 0),
+                     "product NOT LIKE '%-USD'").get("c") or 0)
+               + arch["kalshi"],
            "coin": None, "kalshi": None}
     if coin:
         ts, rows = coin
@@ -528,7 +694,8 @@ def lane_counts(farm):
                       "COALESCE(SUM(net),0) net FROM arb_trades "
                       "GROUP BY state")
     g = out["gaps"]
-    g["judged"] = int(scans.get("c") or 0)
+    g["judged"] = int(scans.get("c") or 0) \
+        + _archived_total(farm, "arb_scans")
     for r in arb:
         if r["state"] == "OPEN":
             g["open"] += r["c"]
@@ -1800,7 +1967,9 @@ def load_learning(farm, now=None):
             else "%s: recorded; no learning change on its newest "
                  "pick." % label if row
             else "%s: no pick saved yet." % label)
-    gaps = _one(farm, "SELECT COUNT(*) c FROM arb_scans")
+    gaps = {"c": int((_one(farm, "SELECT COUNT(*) c FROM arb_scans")
+                      or {}).get("c") or 0)
+                 + _archived_total(farm, "arb_scans")}
     out["lanes"].append(
         "Price gaps: %s checks recorded. Their fee results can make "
         "coins more careful; no separate price-gap size change is saved."
@@ -2065,6 +2234,14 @@ def load_learning(farm, now=None):
     except Exception:
         out["map_graph"] = {"platforms": {}, "events": [],
                             "ts": now}
+    # The opening view of the Learning screen (v2.4.2): plain
+    # per-platform cards -- beating its own past, what changed
+    # lately, the values in force -- from the same records.
+    try:
+        from .learning_map import build_overview
+        out["overview"] = build_overview(farm, now)
+    except Exception:
+        out["overview"] = {"platforms": {}, "ts": now}
     # The variables inventory and the brain library, counted from
     # the same record.  Guarded: a missing table shows as missing,
     # never as a crash and never as invented rows.

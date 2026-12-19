@@ -131,15 +131,13 @@ class PlannedSellReadsNoPermission(unittest.TestCase):
         tmp, farm, _p, now = make(False)
         try:
             hive = farm.trading
-            hive.set_exit_permission("lane", "kalshi",
-                                     "Ask me first")
-            with mock.patch.object(
-                    trading_mod.TradingHive, "exit_permission",
-                    side_effect=AssertionError(
-                        "the sell path read a permission")):
-                out = hive.exit_decision(
-                    "kalshi-pick:1", "kalshi", "kalshi-15m",
-                    reason="planned profit", now=now)
+            # The apparatus is gone entirely (v2.4.2 merge): there
+            # is no permission left for the sell path to read.
+            self.assertFalse(hasattr(hive, "exit_permission"))
+            self.assertFalse(hasattr(hive, "set_exit_permission"))
+            out = hive.exit_decision(
+                "kalshi-pick:1", "kalshi", "kalshi-15m",
+                reason="planned profit", now=now)
             self.assertEqual(out["action"], "exit")
             self.assertIsNone(out["approval_id"])
             self.assertEqual(

@@ -172,37 +172,26 @@ class Case(unittest.TestCase):
 
 
 class TestStopAndPermission(Case):
-    def test_unchosen_asks_and_trade_type_lane_order(self):
+    def test_planned_sell_needs_no_permission_and_no_approval(self):
         who = ("kalshi-pick:12", "kalshi", "kalshi-15m")
-        first = self.t.exit_permission(*who)
-        self.assertEqual((first["permission"], first["selected"]),
-                         ("ask", False))
-        self.assertIn("Nothing was preselected", first["text"])
-        self.t.set_exit_permission("lane", "kalshi", "Auto-kill OK")
-        self.assertTrue(self.t.may_auto_exit(*who))
-        self.t.set_exit_permission("type", "kalshi-15m", "Ask me first")
-        self.assertFalse(self.t.may_auto_exit(*who))
-        self.t.set_exit_permission("trade", "kalshi-pick:12", "auto")
-        self.assertTrue(self.t.may_auto_exit(*who))
-        self.t.set_exit_permission("trade", "kalshi-pick:12", "")
-        self.assertEqual(self.t.exit_permission(*who)["source"], "type")
-
+        # The permission apparatus is gone entirely (v2.4.2 merge):
+        # there is nothing to choose and nothing to read.
+        self.assertFalse(hasattr(self.t, "exit_permission"))
+        self.assertFalse(hasattr(self.t, "set_exit_permission"))
+        self.assertFalse(hasattr(self.t, "may_auto_exit"))
         asked = self.t.exit_decision(
             *who, reason="lost enough", label="15-minute Bitcoin",
             now=NOW)
         again = self.t.exit_decision(
             *who, reason="lost enough", label="15-minute Bitcoin",
             now=NOW + 60)
-        # Ask-me-first is manual/emergency kill only. A planned
-        # sell executes and creates no approval.
+        # A planned sell executes and creates no approval.
         self.assertEqual(asked["action"], "exit")
         self.assertIsNone(asked["approval_id"])
         self.assertFalse(again["approval_created"])
         self.assertEqual(self.farm.q(
             "SELECT * FROM approvals WHERE kind='trade_exit'"), [])
         self.assertIn("Planned sell", asked["text"])
-
-        self.t.set_exit_permission("trade", "kalshi-pick:12", "auto")
         allowed = self.t.exit_decision(*who, reason="lost enough",
                                        now=NOW + 120)
         self.assertEqual(allowed["action"], "exit")
@@ -268,12 +257,6 @@ class TestStopAndPermission(Case):
 
 
     def test_window_type_groups_and_joshua_kill_helper(self):
-        self.t.set_exit_permission("type", "kalshi-15m", "auto")
-        self.assertTrue(self.t.may_auto_exit(
-            "kalshi-pick:1", "kalshi", "kalshi-5m"))
-        self.t.set_exit_permission("type", "kalshi-longer", "auto")
-        self.assertTrue(self.t.may_auto_exit(
-            "kalshi-pick:2", "kalshi", "kalshi-1h"))
         self.window("KXBTC15M-OPEN", NOW - 300, NOW + 600)
         ident = self.farm.ex(
             "INSERT INTO kalshi_paper(book,ticker,side,contracts,"
@@ -388,8 +371,6 @@ class TestStoppedMonitoring(Case):
                           scan_row(), NOW - 7200)
         advance(c, NOW - 3600, 90, 100, 91)
         self.s._store(c)
-        self.t.set_exit_permission(
-            "trade", "coins-campaign:%s" % c["id"], "auto")
         self.bid, self.ask = 81.0, 81.1
         self.t.stop_all(NOW - 10)
         self.s.update_paper(NOW)

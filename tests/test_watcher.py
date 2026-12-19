@@ -391,6 +391,19 @@ class WatcherLoop(unittest.TestCase):
         self.assertEqual(s["age_seconds"], 30)
         self.assertEqual(s["last_check"], self.now)
 
+    def test_watcher_owns_cycles_only_while_its_heartbeat_is_fresh(self):
+        # One owner per cycle (v2.4.2 merge): the app window asks
+        # this before running farm work in-process. A fresh
+        # heartbeat means the watcher is the worker; a stale one
+        # (or none) means the window keeps its standalone manners.
+        self.assertFalse(watcher.watcher_owns_cycles(
+            self.farm, now=self.now))
+        watcher.watcher_cycle(self.farm, self.now)
+        self.assertTrue(watcher.watcher_owns_cycles(
+            self.farm, now=self.now + 30))
+        self.assertFalse(watcher.watcher_owns_cycles(
+            self.farm, now=self.now + 10000))
+
 
 class PolymarketGuaranteedTurn(unittest.TestCase):
     """The watcher loop owes a due Polymarket lane its turn.

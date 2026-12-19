@@ -2395,9 +2395,20 @@ class LearningMap(Anim):
         self.edges = []
         self.bands = []
         self.selected = None
+        # Level of detail (v2.4.2): the map opens on one big
+        # box per platform -- never every node at once -- and a
+        # tap opens that platform's crew at full height.  The
+        # old single-view layout squeezed ~17 boxes per platform
+        # into a third of the screen each; Joshua's verdict was
+        # "everything's crammed in like stuffed on top of each
+        # other."  Staged reveal instead of stuffing.
+        self.focus = None
 
     def set_data(self, data):
         self.data = data or {}
+        platforms = (self.data or {}).get("platforms") or {}
+        if self.focus and self.focus not in platforms:
+            self.focus = None
         self.update()
 
     # -- graph layout -------------------------------------------------
@@ -2413,11 +2424,15 @@ class LearningMap(Anim):
         if not order:
             self.nodes, self.edges, self.bands = nodes, edges, bands
             return nodes
+        if self.focus is None:
+            return self._overview_layout(w, h, order, platforms)
+        if self.focus in platforms:
+            order = [self.focus]
         pulse_ids = set()
         for ev in (d.get("events") or [])[:3]:
             if ev.get("node_id"):
                 pulse_ids.add(ev["node_id"])
-        top = 40.0
+        top = 76.0 if self.focus else 40.0
         band_h = (h - top - 8) / len(order)
         col_x0 = 118.0
         col_w = (w - col_x0 - 16) / 4.0
@@ -2451,7 +2466,69 @@ class LearningMap(Anim):
             for a, b in slot.get("edges") or []:
                 if a in rects and b in rects:
                     edges.append((rects[a], rects[b], platform))
+        if self.focus:
+            nodes.append({
+                "kind": "back", "lane": self.focus, "id": "__back__",
+                "title": "‹ All platforms", "sub": "",
+                "detail": "Back to the platform view: one box "
+                          "per platform, tap one to open its crew.",
+                "pulse": False,
+                "rect": QRectF(14, 36, 150, 26)})
         self.nodes, self.edges, self.bands = nodes, edges, bands
+        return nodes
+
+    def _overview_layout(self, w, h, order, platforms):
+        """Level 0 of the map: one large box per platform --
+        what it learned from, who judges it, how much changed,
+        and its newest recorded learning event.  Nothing else
+        competes for the space; the crew is one tap in."""
+        d = self.data
+        nodes, bands = [], []
+        pulse_ids = set()
+        for ev in (d.get("events") or [])[:3]:
+            if ev.get("node_id"):
+                pulse_ids.add(ev["node_id"])
+        top = 46.0
+        band_h = (h - top - 10) / len(order)
+        newest = {}
+        for ev in d.get("events") or []:
+            p = ev.get("platform")
+            if p and p not in newest:
+                newest[p] = ev
+        for bi, platform in enumerate(order):
+            by = top + bi * band_h
+            bands.append((platform, by, band_h))
+            slot = platforms.get(platform) or {}
+            counts = {}
+            for n in slot.get("nodes") or []:
+                counts[n.get("kind")] = counts.get(n.get("kind"),
+                                                   0) + 1
+            sub = ("%d sources · %d analysts · %d changes · "
+                   "%d picks touched"
+                   % (counts.get("source", 0),
+                      counts.get("analyst", 0),
+                      counts.get("adjustment", 0),
+                      counts.get("pick", 0)))
+            ev = newest.get(platform)
+            if ev:
+                sub += "\nNewest: %s" % (ev.get("label") or "")
+            sub += "\nTap to open %s's crew." % LANE_NAMES.get(
+                platform, platform)
+            detail = ("%s's learning, from its own records: %s. "
+                      "Tap the box to see the sources, analysts, "
+                      "changes and picks themselves."
+                      % (LANE_NAMES.get(platform, platform), sub))
+            nodes.append({
+                "kind": "platform", "lane": platform,
+                "id": "platform:%s" % platform,
+                "title": LANE_NAMES.get(platform, platform),
+                "sub": sub, "detail": detail,
+                "pulse": any((n.get("id") in pulse_ids)
+                             for n in slot.get("nodes") or []),
+                "focus": platform,
+                "rect": QRectF(118, by + 14, w - 134,
+                               band_h - 28)})
+        self.nodes, self.edges, self.bands = nodes, [], bands
         return nodes
 
     def _layout(self, w, h):
@@ -2522,6 +2599,10 @@ class LearningMap(Anim):
         for node in self.nodes:
             if node["rect"].contains(e.position()):
                 self.selected = node
+                if node.get("kind") == "platform":
+                    self.focus = node.get("focus")
+                elif node.get("kind") == "back":
+                    self.focus = None
                 self.picked.emit(node)
                 self.update()
                 return
@@ -2536,9 +2617,19 @@ class LearningMap(Anim):
                 n = len(slot.get("nodes") or [])
                 total += n
                 parts.append("%s %d" % (LANE_NAMES.get(p, p), n))
-            return ("Learning map · %d nodes (%s) · %d recorded "
-                    "learning events"
-                    % (total, " · ".join(parts),
+            if self.focus:
+                return ("Learning map · %s open · %d nodes (%s) · "
+                        "%d recorded learning events"
+                        % (LANE_NAMES.get(self.focus, self.focus),
+                           total, " · ".join(parts),
+                           len(d.get("events") or [])))
+            return ("Learning map · %d platforms, one box each "
+                    "(tap one to open its crew) · %d nodes (%s) · "
+                    "%d recorded learning events"
+                    % (len([p for p in
+                            ("kalshi", "polymarket", "coins")
+                            if d["platforms"].get(p)]),
+                       total, " · ".join(parts),
                        len(d.get("events") or [])))
         return ("Learning map · %s sources · %s patterns · %s picks touched"
                 % (len(d.get("sources") or []),
@@ -2555,14 +2646,21 @@ class LearningMap(Anim):
     def _draw_graph(self, p):
         w, h = self.width(), self.height()
         nodes = self._layout(w, h)
-        text(p, QRectF(16, 8, w - 32, 20),
-             "LEARNING MAP — one band per platform; tap any box "
-             "for the plain words", 13, TEAL, True)
+        if self.focus:
+            text(p, QRectF(16, 8, w - 32, 20),
+                 "LEARNING MAP — %s's crew; tap any box for the "
+                 "plain words" % LANE_NAMES.get(
+                     self.focus, self.focus).upper(), 13, TEAL, True)
+        else:
+            text(p, QRectF(16, 8, w - 32, 20),
+                 "LEARNING MAP — one box per platform; tap one "
+                 "to open its crew", 13, TEAL, True)
         col_x0 = 118.0
         col_w = (w - col_x0 - 16) / 4.0
-        for ci, head in enumerate(self._HEADS):
-            text(p, QRectF(col_x0 + ci * col_w + 4, 26, col_w - 8, 13),
-                 head, 9.5, DIM, True)
+        if self.focus:
+            for ci, head in enumerate(self._HEADS):
+                text(p, QRectF(col_x0 + ci * col_w + 4, 82,
+                               col_w - 8, 13), head, 9.5, DIM, True)
         # Lines first, under the boxes: only the recorded edges.
         p.save()
         for ra, rb, platform in self.edges:
@@ -2596,12 +2694,25 @@ class LearningMap(Anim):
                                      col.blue(), a), 2.2))
                 p.setBrush(Qt.NoBrush)
                 p.drawRoundedRect(rect.adjusted(-3, -3, 3, 3), 11, 11)
-            text(p, QRectF(rect.x() + 9, rect.y() + 4, rect.width() - 18, 16),
-                 node["title"], 11, col, True)
-            text(p, QRectF(rect.x() + 9, rect.y() + 21, rect.width() - 18,
-                           rect.height() - 24),
-                 node["sub"], 10, MUTED, False,
-                 Qt.AlignTop | Qt.AlignLeft, wrap=True)
+            if node.get("kind") == "platform":
+                text(p, QRectF(rect.x() + 16, rect.y() + 12,
+                               rect.width() - 32, 24),
+                     node["title"], 17, col, True)
+                text(p, QRectF(rect.x() + 16, rect.y() + 42,
+                               rect.width() - 32, rect.height() - 52),
+                     node["sub"], 12.5, MUTED, False,
+                     Qt.AlignTop | Qt.AlignLeft, wrap=True)
+            elif node.get("kind") == "back":
+                text(p, QRectF(rect.x() + 9, rect.y() + 5,
+                               rect.width() - 18, 20),
+                     node["title"], 12, col, True)
+            else:
+                text(p, QRectF(rect.x() + 9, rect.y() + 4, rect.width() - 18, 16),
+                     node["title"], 11, col, True)
+                text(p, QRectF(rect.x() + 9, rect.y() + 21, rect.width() - 18,
+                               rect.height() - 24),
+                     node["sub"], 10, MUTED, False,
+                     Qt.AlignTop | Qt.AlignLeft, wrap=True)
         if not nodes:
             text(p, QRectF(16, 90, w - 32, 30),
                  "No learning record yet — the map fills in from "

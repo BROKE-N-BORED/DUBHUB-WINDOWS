@@ -47,7 +47,6 @@ class ExitPermission(Case):
                        timeframe_seconds=3600)
         self.farm.ex("UPDATE dynamic_picks SET numbers=? WHERE id=?",
                      (json.dumps(numbers), pid))
-        self.farm.trading.set_exit_permission("lane", "kalshi", "ask")
         self.assertEqual(
             self.monitor(pid, [[0.20, 500]], [[0.75, 500]], 0.25),
             [(pid, "EXIT")])
@@ -63,9 +62,14 @@ class ExitPermission(Case):
 class JoshuaKill(Case):
     def test_button_only_fresh_book_part_then_rest(self):
         pid = self.open_pick()
-        self.farm.trading.request_exit_approval(
-            "kalshi-pick:%d" % pid, "kalshi", "kalshi-15m",
-            reason="lost enough", now=self.now)
+        # A legacy waiting exit row, as the removed apparatus
+        # used to write it: the Kill button must still close it
+        # out honestly when the trade ends (resolve stays).
+        self.farm.ex(
+            "INSERT INTO approvals(kind,detail,payload,created) "
+            "VALUES('trade_exit',?,?,?)",
+            ("lost enough", json.dumps(
+                {"trade": "kalshi-pick:%d" % pid}), self.now))
         books, bids = [], [[0.65, 30]]
 
         def fresh(ticker):

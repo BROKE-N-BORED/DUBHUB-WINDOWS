@@ -105,6 +105,10 @@ class GovernorSetsToBest(unittest.TestCase):
         self.addCleanup(self.farm.close)
         self.now = time.time()
         self.base = self.now - 200000
+        # The recorded whole the governor measures against,
+        # written the way a real farm's money setup writes it
+        # (the invented-1000 fallback is gone -- v2.4.2).
+        self.farm.set_setting("dyn_allowance", "1000")
 
     def test_strong_loosens_weak_tightens_same_pass(self):
         seed_record(self.farm, "kalshi", STRONG, self.base)
@@ -203,6 +207,10 @@ class AnalystSetsToBest(unittest.TestCase):
         self.addCleanup(self.farm.close)
         self.now = time.time()
         self.base = self.now - 200000
+        # The recorded whole the governor measures against,
+        # written the way a real farm's money setup writes it
+        # (the invented-1000 fallback is gone -- v2.4.2).
+        self.farm.set_setting("dyn_allowance", "1000")
 
     def test_kelly_set_to_the_records_best(self):
         money._ensure_platform_accounts(self.farm.db)

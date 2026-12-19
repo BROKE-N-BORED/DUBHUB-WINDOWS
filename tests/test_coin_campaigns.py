@@ -266,8 +266,6 @@ class TestRealBatch(Case):
 
     def test_full_paper_cycle_buy_monitor_sell_grade_learn(self):
         self.p.coin_candidates(self.save([REAL[0]]), now=NOW, start=True)
-        self.farm.trading.set_exit_permission("lane", "coins",
-                                              "Ask me first")
         price = [45000.0]
         self.s.get = lambda _url: {"bid": str(price[0]),
                                    "ask": str(price[0] + 10),

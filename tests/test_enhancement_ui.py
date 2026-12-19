@@ -93,16 +93,22 @@ class ExistingAndChoices(Base):
                                 "coins-campaign:%d" % loose])
 
     def test_unchosen_is_ask_trade_beats_lane(self):
+        # The record is the emergency_kill_choices setting since
+        # the exit-permission table went with its apparatus
+        # (v2.4.2 merge); kill_choices already fell back to it.
         pid = self.pick(state="open", filled=10)
         trade = existing_trades(self.farm)[0]
         self.assertEqual(effective_kill_policy(trade, kill_choices(
             self.farm)), ("ask", "not chosen"))
-        self.farm.trading.set_exit_permission("type", "kalshi-15m",
-                                              "auto")
+        self.farm.set_setting(
+            "emergency_kill_choices",
+            json.dumps({"lanes": {"kalshi-15m": "auto"}}))
         self.assertEqual(effective_kill_policy(trade, kill_choices(
             self.farm)), ("auto", "lane"))
-        self.farm.trading.set_exit_permission(
-            "trade", "kalshi-pick:%d" % pid, "ask")
+        self.farm.set_setting(
+            "emergency_kill_choices",
+            json.dumps({"lanes": {"kalshi-15m": "auto"},
+                        "trades": {"kalshi-pick:%d" % pid: "ask"}}))
         self.assertEqual(effective_kill_policy(trade, kill_choices(
             self.farm)), ("ask", "trade"))
 

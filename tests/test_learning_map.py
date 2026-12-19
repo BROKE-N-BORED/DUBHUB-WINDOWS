@@ -81,6 +81,11 @@ class GraphTests(unittest.TestCase):
             tmp.cleanup()
 
     def test_widget_graph_layout_and_click(self):
+        # v2.4.2 level-of-detail: the map opens on ONE box per
+        # platform (never every node at once -- the old single
+        # view crammed ~17 boxes per platform into a third of
+        # the screen each).  A tap opens that platform's crew at
+        # full height; the back box returns to the platforms.
         tmp, farm, lv = _learning()
         try:
             w = LearningMap()
@@ -88,23 +93,42 @@ class GraphTests(unittest.TestCase):
             w.set_data(lv["map_graph"])
             w.show()
             self.app.processEvents()
-            nodes = w._layout(1300, 900)
-            self.assertGreaterEqual(len(nodes), 9)
-            for n in nodes:
-                self.assertIn(n["lane"],
-                              ("kalshi", "polymarket", "coins"))
-            got = []
-            w.picked.connect(got.append)
-            target = nodes[0]
             from PySide6.QtCore import QPointF, Qt, QEvent
             from PySide6.QtGui import QMouseEvent
-            ev = QMouseEvent(QEvent.MouseButtonPress,
-                             QPointF(target["rect"].center()),
-                             Qt.LeftButton, Qt.LeftButton,
-                             Qt.NoModifier)
-            w.mousePressEvent(ev)
+
+            def click(node):
+                ev = QMouseEvent(
+                    QEvent.MouseButtonPress,
+                    QPointF(node["rect"].center()),
+                    Qt.LeftButton, Qt.LeftButton, Qt.NoModifier)
+                w.mousePressEvent(ev)
+
+            nodes = w._layout(1300, 900)
+            self.assertEqual([n["kind"] for n in nodes],
+                             ["platform"] * len(nodes))
+            self.assertGreaterEqual(len(nodes), 1)
+            self.assertLessEqual(len(nodes), 3)
+            got = []
+            w.picked.connect(got.append)
+            target = next(n for n in nodes
+                          if n["lane"] == "kalshi")
+            click(target)
             self.assertTrue(got)
             self.assertIn("detail", got[0])
+            self.assertEqual(w.focus, "kalshi")
+            crew = w._layout(1300, 900)
+            expected = len(lv["map_graph"]["platforms"]
+                           ["kalshi"]["nodes"])
+            self.assertEqual(
+                len([n for n in crew
+                     if n["kind"] != "back"]), expected)
+            self.assertGreaterEqual(expected, 6)
+            for n in crew:
+                self.assertIn(n["lane"],
+                              ("kalshi", "polymarket", "coins"))
+            back = next(n for n in crew if n["kind"] == "back")
+            click(back)
+            self.assertIsNone(w.focus)
             self.assertTrue(w.plain().startswith("Learning map"))
         finally:
             tmp.cleanup()
@@ -200,6 +224,32 @@ class RecordedInfluenceTests(unittest.TestCase):
         self.assertEqual(len(pick_edges), 1)
         node = [n for n in kalshi["nodes"] if n["id"] == nid][0]
         self.assertIn("1 pick(s)", node["detail"])
+
+
+class OverviewTests(unittest.TestCase):
+    """The v2.4.2 opening view's data: per platform, plain
+    words only -- beating its own past, what changed lately,
+    the values in force.  No scores or internals."""
+
+    def test_overview_cards_carry_the_three_plain_things(self):
+        tmp, farm, lv = _learning()
+        try:
+            self.assertIn("overview", lv)
+            platforms = lv["overview"]["platforms"]
+            self.assertEqual(set(platforms),
+                             {"kalshi", "polymarket", "coins"})
+            for entry in platforms.values():
+                self.assertTrue(entry["standing"])
+                self.assertTrue(entry["changed"])
+                self.assertTrue(entry["values"])
+                joined = " ".join(
+                    [entry["standing"]] + entry["changed"]
+                    + entry["values"]).lower()
+                for jargon in ("brier", "packet fit",
+                               "governor internal"):
+                    self.assertNotIn(jargon, joined)
+        finally:
+            tmp.cleanup()
 
 
 if __name__ == "__main__":

@@ -210,39 +210,15 @@ class Engine(Case):
         self.farm.set_setting("dyn_brake_losses", "3")
         self.assertFalse(self.p._learning(cand(), self.now)["brake_active"])  # learning adjusts, never stops lane
 
-    def test_alert_flip_buyer_seconds_and_no_buyer(self):
-        hive = self.farm.trading
-        hive.set_exit_permission("lane", "kalshi", "Ask me first")
-        hive.request_exit_approval("kalshi-pick:1", "kalshi", None,
-                           reason="lost enough", label="W1",
-                           now=self.now,
-                           details={"best_buyer": .10, "seconds_left": 300})
-        alerts.sync_exit_alerts(self.farm, self.now)
-        hive.request_exit_approval("kalshi-pick:1", "kalshi", None,
-                           reason="made its planned profit", label="W1",
-                           now=self.now + 60,
-                           details={"best_buyer": .45, "seconds_left": 240})
-        out = alerts.sync_exit_alerts(self.farm, self.now + 60)
-        self.assertTrue(out["updated"])
-        self.assertIn("45.0 cents", out["waiting"][0]["text"])
-        hive.request_exit_approval("kalshi-pick:1", "kalshi", None,
-                           reason="made its planned profit", label="W1",
-                           now=self.now + 120,
-                           details={"best_buyer": None, "seconds_left": 180})
-        out = alerts.sync_exit_alerts(self.farm, self.now + 120)
-        self.assertIn("nobody is buying", out["waiting"][0]["text"])
-
-    def test_fallback_default_off_worker_cannot_set(self):
-        self.assertFalse(self.farm.trading.exit_fallback()["selected"])
-        out = self.farm.trading.set_exit_fallback(
-            "lane", "kalshi", "sell_if_no_answer", 60)
-        self.assertFalse(out["ok"])
-
     def test_settlement_not_approved_and_broken_record_alert(self):
         hive = self.farm.trading
-        hive.set_exit_permission("lane", "kalshi", "Ask me first")
-        hive.request_exit_approval("x", "kalshi", None, reason="lost",
-                           label="X", now=self.now, details={})
+        # A legacy waiting exit row, as the removed apparatus used
+        # to write it: settlement closes it WITHOUT approval --
+        # resolve_exit_approvals stays for exactly this.
+        self.farm.ex(
+            "INSERT INTO approvals(kind,detail,payload,created) "
+            "VALUES('trade_exit',?,?,?)",
+            ("lost", json.dumps({"trade": "x"}), self.now))
         hive.resolve_exit_approvals("x", self.now)
         row = self.farm.one("SELECT status FROM approvals")
         self.assertEqual(row["status"], "closed_without_approval")
