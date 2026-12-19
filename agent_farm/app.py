@@ -45,7 +45,6 @@ from .timeutil import parse_saved_time, timezone_name
 from .plain import (age_text, existing_trades, format_time, plain_error,
                     plain_reason, plain_symbol, plural)
 from .trading import POLL_SECONDS
-from .alerts import sync_exit_alerts, urgent_exit_state
 from .watcher import (history_between_polls, phase2_between_polls,
                       polymarket_between_polls)
 from .home_state import get_home_state
@@ -2365,34 +2364,68 @@ class Window(QMainWindow):
         page = QWidget(); lay = QVBoxLayout(page)
         lay.setContentsMargins(0, 0, 0, 0); lay.setSpacing(7)
         top = QHBoxLayout(); top.setSpacing(14)
-        title = QLabel("Learning — DUBHUB sets this itself")
+        title = QLabel("Learning — what DUBHUB has learned")
         title.setObjectName("title")
         top.addWidget(title)
-        guide = _text("No sliders. Examples only — each pick is "
-                      "reset for its own price and time. Accuracy "
-                      "is per platform, never blended.", "guide")
+        guide = _text("One job for this screen: what the program "
+                      "has learned, and whether its picks are "
+                      "getting better than its own earlier ones — "
+                      "per platform, never blended. The scores and "
+                      "workings live under Details.", "guide")
         top.addWidget(guide, 1)
-        self.learn_map_btn = QPushButton("See the numbers")
-        self.learn_map_btn.setFixedSize(190, 40)
-        self.learn_map_btn.clicked.connect(self._toggle_learn_map)
-        top.addWidget(self.learn_map_btn)
+        # Three views, exactly one on screen (v2.4.2 redesign --
+        # Joshua: the old screen crammed the whole map and a
+        # wall of numbered cards into one view).  Overview is
+        # the opening view: three large platform cards and
+        # nothing else competing with them.
+        self._learn_view_btns = {}
+        for name, label in (("overview", "Overview"),
+                            ("details", "Details"),
+                            ("map", "Map")):
+            btn = QPushButton(label)
+            btn.setFixedSize(120, 40)
+            btn.setCheckable(True)
+            btn.clicked.connect(
+                lambda _=False, n=name: self._show_learn_view(n))
+            self._learn_view_btns[name] = btn
+            top.addWidget(btn)
         lay.addLayout(top)
-        # The map IS the Learning screen (Joshua's spec): the
-        # per-platform graph of sources, analysts, corrections
-        # and the picks they touched.  The numbered cards stay
-        # one tap away behind the button, never the default.
+        # -- Overview: one large card per platform --------------
+        self.learn_overview_box = QWidget()
+        ov_lay = QVBoxLayout(self.learn_overview_box)
+        ov_lay.setContentsMargins(0, 0, 0, 0); ov_lay.setSpacing(10)
+        self._learn_overview_bodies = {}
+        for platform, label in (("kalshi", "Kalshi"),
+                                ("polymarket", "Polymarket"),
+                                ("coins", "Coins")):
+            frame, inner = _card(margins=(18, 14, 18, 14))
+            head = _text(label)
+            head.setStyleSheet("font-size:21px; font-weight:bold; "
+                               "color:#a9e8cf;")
+            inner.addWidget(head)
+            body = QVBoxLayout()
+            body.setContentsMargins(0, 4, 0, 0)
+            body.setSpacing(5)
+            inner.addLayout(body, 1)
+            self._learn_overview_bodies[platform] = body
+            ov_lay.addWidget(frame, 1)
+        lay.addWidget(self.learn_overview_box, 1)
+        # -- Map: one platform at a time inside the widget ------
         self.learn_map_box = QWidget()
+        self.learn_map_box.hide()
         map_lay = QVBoxLayout(self.learn_map_box)
         map_lay.setContentsMargins(0, 0, 0, 0); map_lay.setSpacing(6)
         self.learn_map = LearningMap()
         self.learn_map.picked.connect(self._learn_map_picked)
         map_lay.addWidget(self.learn_map, 1)
         self.learn_map_detail = _text(
-            "Tap any box: what it reviewed, what it found, what "
-            "changed, and which picks it touched.", "plainText")
+            "Tap a platform to open its crew; tap any box there "
+            "for what it reviewed, what it found, what changed, "
+            "and which picks it touched.", "plainText")
         self.learn_map_detail.setFixedHeight(86)
         map_lay.addWidget(self.learn_map_detail)
         lay.addWidget(self.learn_map_box, 1)
+        # -- Details: the numbered cards and scores -------------
         self.learn_cards_box = QWidget()
         self.learn_cards_box.hide()
         lay.addWidget(self.learn_cards_box, 1)
@@ -2476,15 +2509,19 @@ class Window(QMainWindow):
         row.addWidget(cards["track_coins"], 10)
         lay.addLayout(row, 13)
         self._learning_signature = None
+        self._show_learn_view("overview")
         return page
 
-    def _toggle_learn_map(self):
-        show_map = self.learn_map_box.isHidden()
-        self.learn_map_box.setVisible(show_map)
-        self.learn_cards_box.setVisible(not show_map)
-        self.learn_map_btn.setText(
-            "See the numbers" if show_map else "Back to the map")
-        if show_map:
+    def _show_learn_view(self, name):
+        """Exactly one Learning view on screen: the plain
+        Overview (the opening view), the Details (scores and
+        workings), or the Map (one platform's crew at a time)."""
+        self.learn_overview_box.setVisible(name == "overview")
+        self.learn_cards_box.setVisible(name == "details")
+        self.learn_map_box.setVisible(name == "map")
+        for key, btn in self._learn_view_btns.items():
+            btn.setChecked(key == name)
+        if name == "map":
             d = self.state.get("learning_view") or {}
             self.learn_map.set_data(
                 d.get("map_graph") or d.get("map") or {})
@@ -2494,8 +2531,8 @@ class Window(QMainWindow):
                                 for pk in packets)
             self.learn_map_detail.setText(
                 "Learning from %s rows of real history plus its own "
-                "trades, kept per platform. Tap any box for its "
-                "plain words." % format(history_rows, ","))
+                "trades, kept per platform. Tap a platform to open "
+                "its crew." % format(history_rows, ","))
 
     def _learn_map_picked(self, node):
         self.learn_map_detail.setText(node.get("detail") or "")
@@ -2551,6 +2588,25 @@ class Window(QMainWindow):
         if hasattr(self, "learn_map"):
             self.learn_map.set_data(
                 d.get("map_graph") or d.get("map") or {})
+        # Overview cards (the opening view): one platform a
+        # card -- is it beating its own past, what changed
+        # lately, the values its workers are using now.  Plain
+        # words only; the scores live in Details.
+        bodies0 = getattr(self, "_learn_overview_bodies", {})
+        if bodies0:
+            line0 = self._learn_line
+            overview = (d.get("overview") or {}).get(
+                "platforms") or {}
+            for platform, lay0 in bodies0.items():
+                _clear(lay0)
+                entry = overview.get(platform) or {}
+                if entry.get("standing"):
+                    line0(lay0, entry["standing"], "verdict")
+                for text in (entry.get("changed") or [])[:3]:
+                    line0(lay0, "• " + str(text), "why")
+                for text in (entry.get("values") or [])[:3]:
+                    line0(lay0, str(text), "note")
+                lay0.addStretch()
         review, since = d.get("review"), d.get("since") or {}
         bodies, line = self._learn_bodies, self._learn_line
         for key in ("reviewed", "found", "changed", "picks", "results"):
@@ -2757,22 +2813,14 @@ class Window(QMainWindow):
                     len(approvals),
                     _clean(row_data.get("detail"), 220)
                     or "a decision is waiting"), "plainText"), 1)
-            if row_data.get("kind") == "trade_exit":
-                decide = QPushButton("Decide this trade")
-                decide.setObjectName("send")
-                decide.clicked.connect(
-                    lambda _=False, i=row_data["id"]:
-                    self._show_exit_decisions(i))
-                row.addWidget(decide)
-            else:
-                yes = QPushButton("Yes, do this one thing")
-                yes.clicked.connect(
-                    lambda _=False, i=row_data["id"]: self._approve(i))
-                no = QPushButton("No")
-                no.clicked.connect(
-                    lambda _=False, i=row_data["id"]: self._reject(i))
-                row.addWidget(yes)
-                row.addWidget(no)
+            yes = QPushButton("Yes, do this one thing")
+            yes.clicked.connect(
+                lambda _=False, i=row_data["id"]: self._approve(i))
+            no = QPushButton("No")
+            no.clicked.connect(
+                lambda _=False, i=row_data["id"]: self._reject(i))
+            row.addWidget(yes)
+            row.addWidget(no)
             inner.addLayout(row)
             lay.addWidget(frame)
         jobs = state.get("jobs") or []
@@ -3545,60 +3593,6 @@ class Window(QMainWindow):
         self.refresh_all()
         return bool(isinstance(result, dict) and result.get("ok"))
 
-    def _show_exit_decisions(self, approval_id=None):
-        sync_exit_alerts(self.farm)
-        waiting = urgent_exit_state(self.farm)["waiting"]
-        if approval_id is not None:
-            waiting = [x for x in waiting
-                       if x["approval_id"] == approval_id]
-        dialog = QDialog(self)
-        dialog.setWindowTitle("Needs you — one trade")
-        dialog.resize(660, 420)
-        lay = QVBoxLayout(dialog)
-        if not waiting:
-            lay.addWidget(_text(
-                "That exact decision is not waiting anymore. Nothing "
-                "was changed, and no other trade was put in its place.",
-                "plainText"))
-        trades = existing_trades(self.farm)
-        for item in waiting:
-            frame, inner = _card()
-            inner.addWidget(_text(_clean(item.get("text"), 400),
-                                  "plainText"))
-            trade = next((t for t in trades
-                          if t["key"] == item.get("trade")
-                          or (item.get("pick_id")
-                              and t.get("id") == item["pick_id"])), None)
-            if trade is None:
-                inner.addWidget(_text(
-                    "That trade is not open anymore, so there is "
-                    "nothing to kill.", "guide"))
-                clear = QPushButton("Clear this old request")
-
-                def wipe(_=False, item=item):
-                    self.farm.ex(
-                        "UPDATE approvals SET status='rejected',result=? "
-                        "WHERE id=? AND status='waiting'",
-                        ("Cleared: the trade was not open anymore.",
-                         item["approval_id"]))
-                    dialog.accept()
-                    self.refresh_all()
-                clear.clicked.connect(wipe)
-                inner.addWidget(clear)
-            else:
-                kill = QPushButton("Kill this trade")
-                kill.clicked.connect(
-                    lambda _=False, t=trade: (self._kill_trade(t),
-                                              dialog.accept()))
-                inner.addWidget(kill)
-            lay.addWidget(frame)
-        lay.addStretch()
-        later = QPushButton("Not now — leave it as it is")
-        later.clicked.connect(dialog.accept)
-        lay.addWidget(later)
-        dialog.exec()
-        self.refresh_all()
-
     # -- the one coordinator chat box -----------------------------------------
 
     def source(self):
@@ -4054,7 +4048,26 @@ class Window(QMainWindow):
         self.swarm_thread.start()
         return True
 
+    def _watcher_is_the_worker(self):
+        """One owner per cycle (v2.4.2 merge, XP stall evidence):
+        while a live watcher's heartbeat is fresh, it runs the
+        farm's cycles and this window only re-reads the record it
+        leaves -- the window and the watcher used to claim the
+        same minute-cycles from each other and work the same
+        database twice on one disk. Any doubt (no watcher module,
+        no heartbeat, a read problem) means the watcher is not
+        the owner and the window keeps its standalone behaviour."""
+        try:
+            from .watcher import watcher_owns_cycles
+            return bool(watcher_owns_cycles(self.farm))
+        except Exception:
+            return False
+
     def _poll_trading(self):
+        if self._watcher_is_the_worker():
+            self._refresh_in_background()
+            return
+
         def work(_progress=None):
             started = time.monotonic()
             try:
@@ -4063,7 +4076,6 @@ class Window(QMainWindow):
             except Exception:
                 pass
             result = self.farm.trading.recording_poll()
-            sync_exit_alerts(self.farm)
             if not getattr(result, "skipped", ""):
                 polymarket_between_polls(
                     self.farm,
@@ -4085,13 +4097,15 @@ class Window(QMainWindow):
             self._poll_missed = True
 
     def _poll_open_trades(self):
+        if self._watcher_is_the_worker():
+            # The watcher's cycle already polls open trades; the
+            # window's 20-second copy was the second worker.
+            return
         if self.trade_thread is not None and self.trade_thread.isRunning():
             return
 
         def work(_progress=None):
-            out = self.farm.trading.open_trade_poll()
-            if out.get("checked"):
-                sync_exit_alerts(self.farm)
+            self.farm.trading.open_trade_poll()
             return ""
         self._trade_background(work, "Checking open trades")
 

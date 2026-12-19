@@ -58,8 +58,16 @@ PLATFORMS = ("kalshi", "polymarket", "coins")
 LANE_PLATFORM = {"kalshi": "kalshi", "shadow-kalshi": "kalshi",
                  "polymarket": "polymarket", "coins": "coins"}
 FRESH_SECONDS = 600          # an analysis/distribution is fresh
-COMPILE_THROTTLE = 45        # coordinator compiles at most ~1/min
-HISTORY_THROTTLE = 600       # history crew pass at most ~1/10 min
+# Dedupe guard, not a worker timer: the app window and the
+# watcher both call the coordinator cycle when a poll arrives,
+# and one compile per minute serves both callers.
+COMPILE_THROTTLE = 45
+# BACKSTOP only (events.py): the history crew's real trigger
+# is new graded evidence landing -- a settlement, a grading --
+# which fires an alert and runs the pass on the event. This
+# cadence remains solely to catch evidence that arrived
+# without an event (an older write path, a lost alert).
+HISTORY_THROTTLE = 600
 
 SCHEMA = """
 CREATE TABLE IF NOT EXISTS coord_compilations(
@@ -767,20 +775,36 @@ def history_cycle(farm, now=None):
     """The HISTORY/RECORDS crew's own pass: analyze history,
     logs, reports and records; feed corrections back (learning
     adjustments, calibration reviews, the library, the predictor
-    fit). It never picks and never analyzes a live market. Runs
-    from the Records Keeper's background pass on its own
-    throttle, never from a picker or a trade finish."""
+    fit). It never picks and never analyzes a live market.
+
+    Its trigger is an EVENT, not the clock (events.py): the
+    moment new graded evidence lands -- a pick settles, a
+    grading completes -- an evidence alert fires, and the next
+    records pass runs this crew on that event with every
+    analyst's throttle bypassed, in the same pass that sees
+    the event. HISTORY_THROTTLE survives only as the named
+    backstop: it catches evidence that arrived without an
+    event. A trade finish still never runs this pass itself;
+    it fires the alert, and the crew -- woken on the alert --
+    does the work."""
     now = time.time() if now is None else now
+    from . import events
+    evidence_ts = events.pending_evidence_ts(farm)
     try:
         last = float(farm.get_setting("history_last_cycle", "")
                      or 0)
     except Exception:
         last = 0.0
-    if now - last < HISTORY_THROTTLE:
-        return {"skipped": "the history crew ran %.0fs ago"
-                           % (now - last)}
+    if evidence_ts is None and now - last < HISTORY_THROTTLE:
+        return {"skipped": "the history crew ran %.0fs ago and "
+                           "no new graded evidence has landed "
+                           "since" % (now - last)}
+    trigger = ("evidence_event" if evidence_ts is not None
+               else "backstop_timer")
     farm.set_setting("history_last_cycle", str(now))
-    out = {"ran": True, "ts": now}
+    out = {"ran": True, "ts": now, "trigger": trigger,
+           "evidence_ts": evidence_ts}
+    forced = evidence_ts is not None
 
     def _record_error(process, exc):
         reason = ("The history/records crew's %s step failed: %s: %s. "
@@ -800,24 +824,44 @@ def history_cycle(farm, now=None):
     try:
         from .learning import learning_cycle, run_librarian
         out["learning"] = learning_cycle(farm, now)
-        out["librarian"] = run_librarian(farm, now)
+        # The Librarian's own 10-minute throttle is a backstop
+        # like the analysts': on an evidence event the pass
+        # forces it, so it is not the one worker left waiting
+        # on a clock while the rest of the crew runs.
+        out["librarian"] = run_librarian(farm, now, force=forced)
     except Exception as e:
         out["error"] = _record_error("learning_and_librarian", e)
     try:
         from . import allocation
-        out["allocation"] = allocation.review_all(farm, now)
+        out["allocation"] = allocation.review_all(
+            farm, now, force=forced)
     except Exception as e:
         out["allocation_error"] = _record_error("allocation_review", e)
     try:
         from . import edge
-        out["edge"] = edge.review_all(farm, now)
+        out["edge"] = edge.review_all(farm, now, force=forced)
     except Exception as e:
         out["edge_error"] = _record_error("edge_review", e)
     try:
         from . import governor
-        out["governor"] = governor.review_all(farm, now)
+        out["governor"] = governor.review_all(
+            farm, now, force=forced)
     except Exception as e:
         out["governor_error"] = _record_error("governor_review", e)
+    try:
+        from . import packet_learning
+        out["packet_counters"] = packet_learning.review_all(
+            farm, now)
+    except Exception as e:
+        out["packet_counter_error"] = _record_error(
+            "packet_counter_review", e)
+    if evidence_ts is not None:
+        # Consume only the evidence this pass was triggered by;
+        # anything that lands later stays pending and triggers
+        # the next pass on its own event. Consumption happens
+        # after every crew step above (learning, allocation,
+        # edge, governor, packet counters) has run on it.
+        events.mark_evidence_handled(farm, evidence_ts)
     error_keys = [k for k in out if k == "error" or k.endswith("_error")]
     try:
         record_process_event(
@@ -827,7 +871,8 @@ def history_cycle(farm, now=None):
              + ", ".join(error_keys) + ".") if error_keys else
             "History/records pass finished: learning, allocation, edge "
             "and governor reviews each ran or recorded why they did not.",
-            payload={"error_keys": error_keys}, now=now)
+            payload={"error_keys": error_keys, "trigger": trigger,
+                     "evidence_ts": evidence_ts}, now=now)
     except Exception:
         pass
     return out

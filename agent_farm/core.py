@@ -44,7 +44,7 @@ from .swarm import Swarm
 from .trading import TradingHive
 
 APP_NAME = "DUBHUB"
-VERSION = "2.4.1"
+VERSION = "2.4.2"
 
 TEMPLATE_EXTS = {".als", ".alp", ".adg", ".adv", ".alc", ".wav", ".aif",
                  ".aiff", ".mp3", ".flac", ".mid", ".midi", ".fxp", ".zip",
@@ -1744,10 +1744,6 @@ class Farm:
             "Not set up: save its fake money, slippage and safety "
             "margin and it runs by itself every minute.")
         lanes["gaps"]["turned_on"] = bool(scans or gap_set_up)
-        waiting_exits = self._safe_q(
-            "SELECT * FROM approvals WHERE status='waiting' "
-            "AND kind='trade_exit'")
-        lanes["kalshi-15m"]["needs_you"] += len(waiting_exits)
         items = self._safe_q("SELECT * FROM money_items ORDER BY lane, id")
         for row in items:
             key = row["lane"] if row["lane"] in lanes else "other"
@@ -1824,8 +1820,12 @@ class Farm:
             "set_aside_note": ("Set aside from wins is win money "
                                "moved out of reach; free cash is what "
                                "new fake trades may use."),
-            "needs_you": len(waiting_exits),
-            "needs_you_detail": "%d waiting trade-exit approval(s); %d tracked blocked item(s) are not approvals" % (len(waiting_exits), sum(l["blocked_items"] for l in lanes.values())),
+            # Trade-exit approvals went with their apparatus
+            # (v2.4.2 merge): a planned sell needs nobody, so the
+            # count is the lanes' own needs_you, and blocked items
+            # are tracked work, not approvals.
+            "needs_you": sum(l["needs_you"] for l in lanes.values()),
+            "needs_you_detail": "%d tracked blocked item(s) are not approvals" % sum(l["blocked_items"] for l in lanes.values()),
             "skipped_safety": sum(l["skipped_safety"]
                                   for l in lanes.values()),
             "could_not_buy": sum(l["could_not_buy"]
@@ -1901,7 +1901,7 @@ class Farm:
                      r.get("note") or "watcher not running"))
         for table, kind in (("records_audit", "records"),
                             ("kalshi_history_events", "history"),
-                            ("trade_exit_alerts", "alerts")):
+                            ("trade_engine_alerts", "alerts")):
             for r in self._safe_q("SELECT * FROM %s ORDER BY id DESC "
                                   "LIMIT 30" % table):
                 event(r.get("ts") or r.get("created") or r.get("ended"),

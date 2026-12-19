@@ -98,9 +98,11 @@ PRIOR_SHARE_WEIGHT = 1.0
 # evidence counts here any more: the analyst sets each value
 # to the best the platform's own record indicates (see the
 # module notes). The only number left is the review throttle
-# -- a cadence for how often the records pass runs, not a
-# governing value.
-REVIEW_THROTTLE = 600      # seconds between analyst passes
+# -- a BACKSTOP cadence (events.py): the review's real trigger
+# is new graded evidence landing, which runs it on the event
+# with the throttle bypassed; the cadence only catches
+# evidence that arrived without an event. It governs no value.
+REVIEW_THROTTLE = 600      # backstop seconds between passes
 
 SCHEMA = """
 CREATE TABLE IF NOT EXISTS allocation_params(
@@ -593,14 +595,16 @@ class AllocationAnalyst:
                 "params": params_for(farm, self.platform, now)}
 
 
-def review_all(farm, now=None):
+def review_all(farm, now=None, force=False):
     """Every platform's allocation analyst reviews its own
     record, then share weights are re-judged across platforms:
     a platform whose settled picks return more per dollar than
     the cross-platform average earns a larger share of new
     money, and one returning less earns a smaller share. Run
-    by the history/records crew, throttled; the analysts write
-    parameters and records, never picks."""
+    by the history/records crew when new graded evidence lands
+    (force=True on the evidence event); REVIEW_THROTTLE is the
+    backstop cadence only. The analysts write parameters and
+    records, never picks."""
     now = time.time() if now is None else now
     ensure_schema(farm)
     try:
@@ -608,7 +612,7 @@ def review_all(farm, now=None):
                      or 0)
     except Exception:
         last = 0.0
-    if now - last < REVIEW_THROTTLE:
+    if not force and now - last < REVIEW_THROTTLE:
         return {"skipped": "the allocation analysts reviewed "
                            "%.0fs ago" % (now - last)}
     farm.set_setting("allocation_last_review", str(now))
