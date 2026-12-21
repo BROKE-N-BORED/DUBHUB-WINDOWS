@@ -73,7 +73,11 @@ class PulledBand(unittest.TestCase):
         self.assertIn("Model pulled to price",
                       band["plain"])
         self.assertIn("at/below the price", band["plain"])
-        self.assertIn("20 graded", band["plain"])
+        # 20 own graded chances + the packet cell that
+        # corroborates (v3's Kalshi 15-minute cell for this
+        # band, 578 measured chances) = 598 graded chances in
+        # the verdict's own words.
+        self.assertIn("598 graded", band["plain"])
         # And on the trade detail the phone and PC both paint:
         # the steering sentence is inside the why lines.
         import json as _json
@@ -273,27 +277,31 @@ class ThinRecordChangesNothing(unittest.TestCase):
     def test_no_steering_without_evidence(self):
         farm = _farm(self)
         now = time.time()
-        band = L.band_calibration(farm, "kalshi", 0.26,
-                                  price=0.16, side="yes",
+        band = L.band_calibration(farm, "kalshi", 0.55,
+                                  price=0.45, side="yes",
                                   before=now)
         self.assertNotIn("steering", band)
         # Steering needs the lane's own graded record, and
         # there is none -- that is this test's subject, and it
         # still holds.  The one thing that DOES move the
         # number is the shipped packet record: the real cell
-        # this price falls in (123 real chances, won 12.2%
-        # against 14.7c average prices) is negative evidence,
-        # and since 2026-12-19 negative packet evidence is
-        # learned from, not gated away (packet_learning.py).
-        # The chance equals the raw number corrected down by
+        # this price falls in (v3's Kalshi 15-minute cell:
+        # 501 measured chances, won 42.3% against 44.5c
+        # average prices) is negative evidence, and since
+        # 2026-12-19 negative packet evidence is learned
+        # from, not gated away (packet_learning.py).  The
+        # chance equals the raw number corrected down by
         # exactly that cell's measured bias, with the record
-        # attached.
+        # attached.  (The 0.16 probe this test used before
+        # v2.4.4 now lands in a v3 cell measured at +0.0019
+        # bias -- no negative evidence wins there, so nothing
+        # corrects; positive data is never touched.)
         self.assertIn("packet_negative", band)
         self.assertEqual(band["prob"],
                          band["packet_negative"]["prob"])
-        self.assertLess(band["prob"], 0.26)
+        self.assertLess(band["prob"], 0.55)
         self.assertEqual(band["packet_negative"]["cell"]["n"],
-                         123)
+                         501)
 
 
 if __name__ == "__main__":

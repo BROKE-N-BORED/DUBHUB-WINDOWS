@@ -47,19 +47,26 @@ class Case(unittest.TestCase):
 
 
 class Evidence(Case):
-    def test_unproven_meaningful_and_proven_larger(self):
+    def test_no_record_stands_down_and_measured_record_sizes(self):
+        # v2.4.8 replaced this test's old premise (an unproven
+        # family still got a meaningful governor-fraction Kelly
+        # size; a proven one got more).  Under the sizing
+        # worker (sizing.py) a family with no measured record
+        # stands down at $0 -- that stand-down is what let one
+        # unproven Polymarket pick take a whole platform in
+        # the 6406 failure -- and a family whose record earns a
+        # positive lower bound is sized from that record.
         pin_platform(self.farm, "kalshi")
-        small = self.p.evaluate([cand()], NOW)[0]["dollars"]
-        # Meaningful, not dust -- and smaller than the old flat
-        # half Kelly on purpose: the sizing governor starts an
-        # unproven lane at 0.10x Kelly and only earns size up
-        # (governor.py, Item 3).  $6.25 here is 62 contracts.
-        self.assertGreater(small, 5.0)
-        qualify(self.farm, "kalshi-btc-normal-curve-15m-v1", "kalshi")
+        none = self.p.evaluate([cand()], NOW)[0]["dollars"]
+        self.assertEqual(none, 0.0)
         self.farm.ex("DELETE FROM dynamic_picks")
-        full = self.p.evaluate([cand()], NOW)[0]
-        self.assertEqual(full["evidence_class"], "proven")
-        self.assertGreater(full["dollars"], small)
+        record_proof(self.farm, "Dynamic swarm", 200, 0.05,
+                     0.02, 5.0, data_snapshot_id="test-snapshot",
+                     fee_schedule_version="test-fee-v1",
+                     notes="per-$ sizing fixture: returns per "
+                     "$1 staked after fees", now=NOW)
+        sized = self.p.evaluate([cand()], NOW)[0]["dollars"]
+        self.assertGreater(sized, 5.0)
 
     def test_no_edge_refused(self):
         rows = self.p.evaluate([cand(edge=0.01, calibrated_edge=0.01,
@@ -120,6 +127,20 @@ class Evidence(Case):
 class ShadowPaper(Case):
     def test_signal_through_risk_to_fill_and_settlement(self):
         self.farm.set_setting("dyn_dynamic_bounds", "1")
+        # v2.4.8: the shadow-Kalshi paper size comes from the
+        # sizing worker, from the variant family's own measured
+        # record (sizing.py); with no record the worker stands
+        # the family down and no paper pick is created.  Seed
+        # the per-$ proof records the worker reads for both
+        # timing variants (positive, positive lower bound) and
+        # the Kalshi platform's own cash, throwaway only.
+        pin_platform(self.farm, "kalshi")
+        for variant in (shadow.KALSHI_T12, shadow.KALSHI_T10):
+            record_proof(self.farm, variant, 200, 0.05, 0.02,
+                         5.0, data_snapshot_id="test-snapshot",
+                         fee_schedule_version="test-fee-v1",
+                         notes="per-$ sizing fixture: returns "
+                         "per $1 staked after fees", now=NOW)
         now, close = 1_797_400_000.0, 1_797_400_600.0
         window = {"ticker": "KXBTC15M-S", "event_ticker": "S",
                   "open_ts": close - 900, "close_ts": close,

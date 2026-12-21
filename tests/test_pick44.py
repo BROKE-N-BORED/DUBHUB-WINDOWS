@@ -57,6 +57,33 @@ class Case(unittest.TestCase):
         p = farm.trading.picks
         p.save_settings(LIMITS); p.set_enabled(True)
         farm.trading.setup_evidence = lambda: {}
+        # v2.4.8: Kalshi picks are sized by the sizing worker
+        # from the family's own measured record (sizing.py); a
+        # family with no record stands down at $0.  These tests
+        # exercise the chain downstream of a sized pick, so the
+        # fixture seeds the record the worker reads -- a per-$
+        # proof record for the Dynamic swarm family, positive
+        # with a positive lower bound -- and the Kalshi
+        # platform's own starting cash (the farm's one-time
+        # platform migration ran before these typed limits were
+        # saved, so pin it directly, as test_paper_money does).
+        from agent_farm.control import record_proof
+        record_proof(farm, MAIN_RULE, 200, 0.05, 0.02, 5.0,
+                     data_snapshot_id="test-snapshot",
+                     fee_schedule_version="test-fee-v1",
+                     notes="per-$ sizing fixture: returns per "
+                     "$1 staked after fees",
+                     now=self.now)
+        from agent_farm.money import PLATFORMS
+        farm.ex("CREATE TABLE IF NOT EXISTS platform_accounts("
+                "platform TEXT PRIMARY KEY, start REAL NOT NULL,"
+                "ts REAL NOT NULL)")
+        for plat in PLATFORMS:
+            farm.ex("INSERT INTO platform_accounts(platform,"
+                    "start,ts) VALUES(?,?,?) ON CONFLICT(platform)"
+                    " DO UPDATE SET start=excluded.start",
+                    (plat, 1000.0 if plat == "kalshi" else 0.0,
+                     self.now))
         return farm, p
 
     def window(self, ticker="W1", close=None, duration=900):
@@ -266,7 +293,14 @@ class LearningMovesNumbers(Case):
                         (self.now - 10000, "S%d" % i, MAIN_RULE, numbers,
                          self.now - 5000))
         rows = p.evaluate([deal(seconds_left=700)], self.now)
-        self.assertGreater(rows[0]["dollars"], 0)
+        if seconds is None:
+            self.assertGreater(rows[0]["dollars"], 0)
+        # With graded losses seeded, the family's live record
+        # governs sizing (v2.4.8): three taken losses at -$0.10
+        # a dollar put the record's lower bound under zero, so
+        # the sizing worker stands the family down at $0 --
+        # smaller than the base farm's sized pick, which is
+        # what the assertions below compare against.
         return p, self.pick(rows[0]["id"], p)
 
     def test_taken_skipped_and_late_losses_move_bar_timing_and_size(self):
