@@ -49,6 +49,21 @@ _DATA_NAME_V2 = "packets_v2_polymarket_coins_allcoins.json"
 def _data_path_v2():
     return os.path.join(os.path.dirname(_DATA_PATH), _DATA_NAME_V2)
 
+
+# The v3 packet file (v2.4.4): the Phase-1 evidence pass of
+# 2026-12-20 -- cells and fits re-measured on the corpora on
+# hand with pre-declared chronological train/test splits
+# (Polymarket's full 39.5M-row row-level record; the Kalshi
+# 15-minute record from XP's own settled windows).  Same
+# import discipline as v2: a third versioned pass over v1+v2,
+# each version's rows kept under its own label.
+VERSION_V3 = "packets-v3-phase1-evidence"
+_DATA_NAME_V3 = "packets_v3.json"
+
+
+def _data_path_v3():
+    return os.path.join(os.path.dirname(_DATA_PATH), _DATA_NAME_V3)
+
 SCHEMA = """
 CREATE TABLE IF NOT EXISTS base_rates(
     id INTEGER PRIMARY KEY, lane TEXT, band_lo REAL, band_hi REAL,
@@ -97,6 +112,9 @@ def ensure_packets(farm):
     if _meta(farm, "version_v2") != VERSION_V2:
         _import_packet_file(farm, _data_path_v2(), VERSION_V2,
                             "version_v2")
+    if _meta(farm, "version_v3") != VERSION_V3:
+        _import_packet_file(farm, _data_path_v3(), VERSION_V3,
+                            "version_v3")
     return have
 
 
@@ -289,7 +307,8 @@ def packets_summary(farm, now=None):
     report: what was loaded, from which corpus, and each fit's
     verdict in plain words."""
     ensure_packets(farm)
-    out = {"version": _meta(farm, "version_v2")
+    out = {"version": _meta(farm, "version_v3")
+           or _meta(farm, "version_v2")
            or _meta(farm, "version"), "lanes": {}}
     rows = farm.q("SELECT lane, source, COUNT(*) cells, "
                   "SUM(n) samples, MIN(band_lo) lo FROM base_rates "

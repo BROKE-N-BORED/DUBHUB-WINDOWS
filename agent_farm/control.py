@@ -39,6 +39,8 @@ CREATE TABLE IF NOT EXISTS strategy_proof_records(
  max_drawdown_dollars REAL, worst_loss_dollars REAL,
  beats_cash INTEGER, beats_market_baseline INTEGER,
  data_snapshot_id TEXT, fee_schedule_version TEXT, notes TEXT);
+CREATE INDEX IF NOT EXISTS strategy_proof_variant_ts
+ ON strategy_proof_records(variant_id, recorded_ts, id);
 """
 
 HOLD_TEXT = ("Entries are held: no new pick, fill, lot, buy-back, "
@@ -53,6 +55,14 @@ def ensure_schema(farm):
             "AND name IN ('strategy_registry',"
             "'strategy_proof_records')").fetchone()[0]
         if have == 2:
+            # Existing database: proof_verdict's newest-record
+            # lookup (variant, recorded_ts DESC, id DESC) ran a
+            # full scan plus a temp B-tree before this index
+            # existed (v2.4.7, audit §2.6; proven with EXPLAIN
+            # QUERY PLAN on the 2026-12-18 database copy).
+            farm.db.execute(
+                "CREATE INDEX IF NOT EXISTS strategy_proof_variant_ts "
+                "ON strategy_proof_records(variant_id, recorded_ts, id)")
             return
         # Never executescript here: it commits any open transaction,
         # and the pick batch judges proof inside its own.

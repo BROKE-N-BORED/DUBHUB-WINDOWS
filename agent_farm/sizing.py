@@ -1,0 +1,403 @@
+"""The sizing worker: one sizing authority for binary picks.
+
+What happened (2026-12-19, pick 6406): a Polymarket pick was
+sized at $91.43 -- nearly the whole of its platform's cash --
+by three compounding pieces of the old sizing culture: a
+five-sample calibration band taken at face value, a Kelly
+fraction multiplied against the account's $1,000 allowance
+instead of the platform's own cash, and a fixed invented
+"unproven evidence" factor of 0.75 as the only brake.  It
+settled at -$91.43 and flipped the whole book by itself.  The
+aftermath was the opposite failure: learned sizing collapsed
+to pennies.  Both failure modes were fixed numbers doing a
+worker's job, and Joshua's governor principle forbids
+replacing them with new fixed numbers of our own.
+
+So this worker sizes from the family's own measured record,
+and nothing else:
+
+* The family record is the per-dollar returns (profit per
+  dollar staked, after fees, cost counted exactly the way
+  allocation._pick_cost counts it) of the family's settled
+  picks on its own lane, plus -- when the family has no live
+  samples yet -- a per-$ proof record from the program's own
+  proof book (strategy_proof_records; a record counts as a
+  per-$ sizing record only when its notes say so, because
+  family_evidence's per-trade campaign records are a
+  different unit and are not read here).
+* The record is trusted only up to its lower bound:
+  mu_adj = mean - t(0.95, n-1) * std / sqrt(n), the
+  one-sided Student-t lower confidence bound of the
+  family's own sample mean.  The 0.95 is the estimator's
+  confidence level, not a trading constant: the t value
+  comes from the sample's own degrees of freedom, so a
+  thin or scattered record earns a bound at or below zero
+  by its own arithmetic, and a proven record earns real
+  size the same way.  A sample under two has no spread and
+  no bound exists -- that is the math, not a minimum
+  evidence count somebody picked.
+* The pick itself contributes its fee-exact edge: with
+  unit_cost = price + fee per unit, e_pick = (prob -
+  unit_cost) / unit_cost is this pick's expected return
+  per $1 at the lane's calibrated chance.  The trusted
+  edge is the smaller of the pick's edge and the family's
+  bound -- a pick may not claim more than its family's
+  record supports, and a family may not lend a pick more
+  than the pick's own price offers.
+* Size is the binary Kelly fraction for the trusted edge,
+  f = e_used / b with b = (1 - unit_cost) / unit_cost the
+  net win payoff per $1, applied to the PLATFORM's own
+  cash -- never the account allowance.  The only clamps
+  are physical: a fraction cannot be under 0 or over 1
+  (a platform cannot stake more than it holds), the share
+  count is a whole number, and a size under the venue's
+  own minimum is no size at all.
+
+A stand-down is a sizing outcome, not a gate: size 0 with
+the reason, carrying the record's own numbers, written on
+the pick.  Every call returns the full audit dict -- the
+family record, both edges, the fraction, the cash it was
+judged against -- so a sized pick and a refused one alike
+show exactly what they were judged on.  This module never
+picks, never analyzes a market and never places anything;
+it only answers "how much, and why".
+"""
+import math
+import time
+
+from .allocation import _pick_cost
+
+# The marker a proof record carries in its notes when it is
+# a per-$ sizing record (returns per $1 staked after fees).
+# Proof records state their unit in their notes; a record
+# without this marker is some other unit (family_evidence's
+# are per-trade) and is never read as a sizing record.
+PER_DOLLAR_MARKER = "per-$"
+
+
+def _betacf(a, b, x):
+    """Continued fraction for the incomplete beta function
+    (the standard Numerical Recipes form)."""
+    max_iter, eps, fpmin = 200, 3.0e-14, 1.0e-300
+    qab, qap, qam = a + b, a + 1.0, a - 1.0
+    c = 1.0
+    d = 1.0 - qab * x / qap
+    if abs(d) < fpmin:
+        d = fpmin
+    d = 1.0 / d
+    h = d
+    for m in range(1, max_iter + 1):
+        m2 = 2 * m
+        aa = m * (b - m) * x / ((qam + m2) * (a + m2))
+        d = 1.0 + aa * d
+        if abs(d) < fpmin:
+            d = fpmin
+        c = 1.0 + aa / c
+        if abs(c) < fpmin:
+            c = fpmin
+        d = 1.0 / d
+        h *= d * c
+        aa = -(a + m) * (qab + m) * x / ((a + m2) * (qap + m2))
+        d = 1.0 + aa * d
+        if abs(d) < fpmin:
+            d = fpmin
+        c = 1.0 + aa / c
+        if abs(c) < fpmin:
+            c = fpmin
+        d = 1.0 / d
+        delta = d * c
+        h *= delta
+        if abs(delta - 1.0) < eps:
+            break
+    return h
+
+
+def _betainc(a, b, x):
+    """The regularized incomplete beta function I_x(a, b)."""
+    if x <= 0.0:
+        return 0.0
+    if x >= 1.0:
+        return 1.0
+    bt = math.exp(math.lgamma(a + b) - math.lgamma(a)
+                  - math.lgamma(b) + a * math.log(x)
+                  + b * math.log(1.0 - x))
+    if x < (a + 1.0) / (a + b + 2.0):
+        return bt * _betacf(a, b, x) / a
+    return 1.0 - bt * _betacf(b, a, 1.0 - x) / b
+
+
+def _t_cdf(t, df):
+    if t == 0.0:
+        return 0.5
+    x = df / (df + t * t)
+    ib = _betainc(df / 2.0, 0.5, x)
+    return 1.0 - 0.5 * ib if t > 0 else 0.5 * ib
+
+
+def t_critical_95(df):
+    """The one-sided Student-t 0.95 quantile for df >= 1
+    degrees of freedom, pure stdlib: the t whose CDF (through
+    the regularized incomplete beta function) is 0.95, found
+    by bisection.  df=1 -> 6.3138, df=5 -> 2.0150, and the
+    large-df limit is the normal 1.644854."""
+    df = int(df)
+    if df < 1:
+        raise ValueError("t_critical_95 needs df >= 1, got %r"
+                         % (df,))
+    lo, hi = 0.0, 1.0
+    while _t_cdf(hi, df) < 0.95:
+        hi *= 2.0
+    for _ in range(200):
+        mid = 0.5 * (lo + hi)
+        if _t_cdf(mid, df) < 0.95:
+            lo = mid
+        else:
+            hi = mid
+        if hi - lo < 1e-10:
+            break
+    return 0.5 * (lo + hi)
+
+
+def _usd(v):
+    """A per-dollar figure the way the pick records state it:
+    +$0.2038 / -$0.7115."""
+    if v is None:
+        return "no figure"
+    return ("+$" if v >= 0 else "-$") + ("%.4f" % abs(v))
+
+
+def _newest_proof(farm, family):
+    """The newest proof record for this variant, read the way
+    family_evidence reads its book: defensively, None when
+    the table or the variant is not there."""
+    try:
+        return farm.one(
+            "SELECT * FROM strategy_proof_records WHERE "
+            "variant_id=? ORDER BY recorded_ts DESC, id DESC "
+            "LIMIT 1", (family,))
+    except Exception:
+        return None
+
+
+def _proof_summary(rec):
+    """The proof record as the audit dict carries it -- only
+    when the record is a per-$ sizing record (its notes say
+    so); any other unit is not a sizing record at all."""
+    if not rec:
+        return None
+    notes = str(rec.get("notes") or "")
+    if PER_DOLLAR_MARKER not in notes:
+        return None
+    lb = rec.get("expectancy_lower_bound")
+    exp = rec.get("expectancy_after_costs")
+    return {"variant_id": rec.get("variant_id"),
+            "oos_trades": int(rec.get("oos_trades") or 0),
+            "expectancy_after_costs":
+                None if exp is None else float(exp),
+            "expectancy_lower_bound":
+                None if lb is None else float(lb),
+            "recorded_ts": rec.get("recorded_ts"),
+            "notes": notes}
+
+
+def family_record(farm, lane, family, now=None):
+    """One family's measured record for sizing: its settled
+    picks' per-dollar returns on its own lane, and the lower
+    bound that record earns.
+
+    Live samples govern whenever they exist.  With no live
+    samples, a per-$ proof record carrying a lower bound
+    stands as the record (its expectancy as the mean, its
+    lower bound as mu_adj, its out-of-sample trade count as
+    n, no spread -- the replay already folded its spread
+    into the bound).  Either way the proof summary rides
+    along under "proof" when the newest proof record is a
+    per-$ record.  mu_adj is None when no bound exists: a
+    live sample under two, or nothing measured at all.
+    """
+    now = time.time() if now is None else now
+    rows = []
+    try:
+        rows = farm.q(
+            "SELECT * FROM dynamic_picks WHERE lane=? AND "
+            "rule=? AND state IN ('settled','closed') AND "
+            "pnl IS NOT NULL ORDER BY id", (lane, family)) or []
+    except Exception:
+        rows = []
+    returns = []
+    wins = 0
+    for r in rows:
+        cost = _pick_cost(r)
+        if cost > 0:
+            ret = float(r.get("pnl") or 0) / cost
+            returns.append(ret)
+            if float(r.get("pnl") or 0) > 0:
+                wins += 1
+    live_n = len(returns)
+    proof = _proof_summary(_newest_proof(farm, family))
+    rec = {"family": family, "lane": lane, "live_n": live_n,
+           "proof": proof}
+    if live_n:
+        n = live_n
+        mean = sum(returns) / n
+        rec.update({"n": n, "wins": wins,
+                    "win_rate": round(wins / n, 6),
+                    "mean": round(mean, 6)})
+        if n >= 2:
+            var = sum((x - mean) ** 2 for x in returns) \
+                / (n - 1)
+            std = math.sqrt(var)
+            mu_adj = mean - t_critical_95(n - 1) \
+                * std / math.sqrt(n)
+            rec.update({"std": round(std, 6),
+                        "mu_adj": round(mu_adj, 6)})
+            rec["plain"] = (
+                "%s on %s: %d settled picks, %d wins (%.0f%%), "
+                "%s a dollar after fees on average, spread "
+                "%s a dollar, lower bound %s a dollar."
+                % (family, lane, n, wins, 100.0 * wins / n,
+                   _usd(rec["mean"]), _usd(rec["std"]),
+                   _usd(rec["mu_adj"])))
+        else:
+            rec.update({"std": None, "mu_adj": None})
+            rec["plain"] = (
+                "%s on %s: 1 settled pick (%s a dollar after "
+                "fees). A sample of one has no spread, so no "
+                "lower bound exists and no size is earned."
+                % (family, lane, _usd(rec["mean"])))
+        return rec
+    if proof is not None \
+            and proof["expectancy_lower_bound"] is not None:
+        rec.update({
+            "n": proof["oos_trades"], "wins": None,
+            "win_rate": None,
+            "mean": proof["expectancy_after_costs"],
+            "std": None,
+            "mu_adj": proof["expectancy_lower_bound"]})
+        rec["plain"] = (
+            "%s on %s: no settled picks of its own yet; it "
+            "stands on its per-$ proof record: %d "
+            "out-of-sample trades, %s a dollar after fees, "
+            "lower bound %s a dollar."
+            % (family, lane, proof["oos_trades"],
+               _usd(rec["mean"]), _usd(rec["mu_adj"])))
+        return rec
+    rec.update({"n": 0, "wins": 0, "win_rate": None,
+                "mean": None, "std": None, "mu_adj": None})
+    if proof is not None:
+        rec["plain"] = (
+            "%s on %s: no settled picks, and its per-$ proof "
+            "record states no lower bound -- nothing measured "
+            "to size on." % (family, lane))
+    else:
+        rec["plain"] = (
+            "%s on %s: no graded record and no proof record "
+            "-- nothing measured to size on." % (family, lane))
+    return rec
+
+
+def size_for(farm, *, lane, family, prob, price, fee_per_unit,
+             platform_cash, min_qty=1, now=None):
+    """The size for one binary pick, from its family's
+    measured record and the platform's own cash.  Returns the
+    full audit dict either way; a stand-down is dollars 0
+    with the reason carrying the numbers it was judged on.
+    """
+    now = time.time() if now is None else now
+    cash = float(platform_cash or 0)
+    price = float(price or 0)
+    fee = float(fee_per_unit or 0)
+    unit_cost = price + fee
+    rec = family_record(farm, lane, family, now=now)
+    out = {"sized": False, "dollars": 0.0, "qty": 0,
+           "fraction": 0.0, "unit_cost": round(unit_cost, 6),
+           "edge_pick": None, "edge_used": None,
+           "payoff_b": None, "platform_cash": cash,
+           "family": rec, "reason": ""}
+    if prob is None:
+        out["reason"] = (
+            "no calibrated chance was supplied for this pick, "
+            "so there is no edge to size on")
+        return out
+    if unit_cost <= 0 or unit_cost >= 1:
+        out["reason"] = (
+            "the all-in cost is $%.4f a share (price $%.4f + "
+            "fee $%.4f): a binary pays $1, so at or above $1 "
+            "all-in there is no payoff to size on"
+            % (unit_cost, price, fee))
+        return out
+    prob = float(prob)
+    e_pick = (prob - unit_cost) / unit_cost
+    b = (1.0 - unit_cost) / unit_cost
+    out.update({"edge_pick": round(e_pick, 6),
+                "payoff_b": round(b, 6)})
+    mu_adj = rec["mu_adj"]
+    if mu_adj is None:
+        if rec["live_n"] == 0 and rec["proof"] is None:
+            out["reason"] = (
+                "%s on %s stands down: no graded record and "
+                "no proof record -- nothing measured to size "
+                "on" % (family, lane))
+        else:
+            out["reason"] = (
+                "%s on %s stands down: %s"
+                % (family, lane, rec["plain"]))
+        return out
+    if mu_adj <= 0:
+        if rec["live_n"]:
+            out["reason"] = (
+                "%s on %s stands down on its measured record: "
+                "%d settled picks, %s a dollar after fees on "
+                "average, but the record's own spread (%s a "
+                "dollar) puts its lower bound at %s a dollar, "
+                "so no size is earned"
+                % (family, lane, rec["n"], _usd(rec["mean"]),
+                   _usd(rec["std"]), _usd(mu_adj)))
+        else:
+            out["reason"] = (
+                "%s on %s stands down on its measured record: "
+                "its per-$ proof record over %d out-of-sample "
+                "trades puts its lower bound at %s a dollar, "
+                "so no size is earned"
+                % (family, lane, rec["n"], _usd(mu_adj)))
+        return out
+    e_used = min(e_pick, mu_adj)
+    out["edge_used"] = round(e_used, 6)
+    if e_used <= 0:
+        out["reason"] = (
+            "this pick's own fee-exact edge is %s a dollar at "
+            "the all-in cost of $%.4f -- not above zero, so "
+            "no size is earned, whatever the family record "
+            "trusts (%s a dollar)"
+            % (_usd(round(e_pick, 6)), unit_cost,
+               _usd(mu_adj)))
+        return out
+    fraction = e_used / b
+    fraction = min(1.0, max(0.0, fraction))
+    out["fraction"] = round(fraction, 6)
+    qty = int(math.floor(fraction * cash / unit_cost))
+    minimum = max(1, int(min_qty))
+    if qty < minimum:
+        out["reason"] = (
+            "the trusted edge (%s a dollar) earns %d "
+            "contract%s at $%.4f all-in on the platform's "
+            "$%.2f, under the venue minimum of %d, so nothing "
+            "is placed"
+            % (_usd(round(e_used, 6)), qty,
+               "" if qty == 1 else "s", unit_cost, cash,
+               minimum))
+        return out
+    dollars = round(qty * unit_cost, 6)
+    out.update({"sized": True, "dollars": dollars, "qty": qty})
+    basis = ("%d settled picks" % rec["n"]) if rec["live_n"] \
+        else ("a per-$ proof record over %d out-of-sample "
+              "trades" % rec["n"])
+    out["reason"] = (
+        "sized on the family's measured record (%s, lower "
+        "bound %s a dollar): this pick's fee-exact edge is "
+        "%s a dollar, trusted edge %s, Kelly fraction %.4f "
+        "of the platform's $%.2f -> %d contracts, $%.2f"
+        % (basis, _usd(mu_adj), _usd(round(e_pick, 6)),
+           _usd(round(e_used, 6)), fraction, cash, qty,
+           dollars))
+    return out

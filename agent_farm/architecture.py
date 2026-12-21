@@ -49,6 +49,12 @@ platform/market data (saved by the paced lanes)
   -> CoordinatorCompiler.distribute()   (to analyzer teams + pickers)
   -> AnalyzerTeam.refresh() per platform (analyzer's own data)
   -> PickerTeam / lane pickers pick, using analyses + distribution
+  -> execute_picker_takes()             (the lane execution step:
+     each recorded "take" is handed to its platform lane, which
+     re-judges it on the current real book after fees at the edge
+     analyst's bar and either trades it through the lane's normal
+     paper path or refuses it with the lane's reason; the outcome
+     is recorded in picker_executions, once per decision)
   -> PickTeam per pick watches and manages what was picked.
 """
 import json
@@ -86,6 +92,9 @@ CREATE TABLE IF NOT EXISTS picker_decisions(
   id INTEGER PRIMARY KEY, platform TEXT, market_key TEXT, ts REAL,
   analysis_id INTEGER, compilation_id INTEGER, decision TEXT,
   reason TEXT, payload TEXT);
+CREATE TABLE IF NOT EXISTS picker_executions(
+  decision_id INTEGER PRIMARY KEY, ts REAL, outcome TEXT,
+  reason TEXT, pick_id INTEGER, platform TEXT, market_key TEXT);
 CREATE TABLE IF NOT EXISTS pick_teams(
   pick_id INTEGER PRIMARY KEY, platform TEXT, kind TEXT,
   created_ts REAL, state TEXT DEFAULT 'watching');
@@ -468,7 +477,19 @@ class PickerTeam:
     uncompiled, undistributed data is exactly the merged flow
     this architecture replaces. Its decision is recorded in
     picker_decisions; turning a decision into a paper trade is
-    the lane execution step, downstream of the pick."""
+    the lane execution step, downstream of the pick
+    (``execute_picker_takes`` below).
+
+    The pick itself carries NO bar of its own: a "take" means the
+    analyzer's chance stands above the market price in the
+    analysis, so there is a candidate worth the lane's time. The
+    binding advantage test is the lane's, applied at execution on
+    the real book, after fees, at the edge analyst's current
+    worker-set bar -- the same gates a direct lane pick must
+    pass. (This picker used to demand a hard-coded 1% gross gap
+    here; a fixed bar in the pick step, blind to fees and to the
+    analyst's values, was a governor-principle defect, removed
+    2026-12-20 on Joshua's D1 ruling.)"""
 
     def __init__(self, farm, platform):
         if platform not in PLATFORMS:
@@ -521,14 +542,20 @@ class PickerTeam:
         decision, reason = "skip", "no edge in the analysis"
         if prob is not None and market is not None:
             edge = prob - market
-            if edge > 0.01:
+            if edge > 0:
                 decision = "take"
                 reason = ("analyzer chance %.3f vs market %.3f "
-                          "(edge %+.3f), on the coordinator's "
-                          "compiled snapshot" % (prob, market, edge))
+                          "(gap %+.3f), on the coordinator's "
+                          "compiled snapshot: a candidate for the "
+                          "lane execution step, which re-judges it "
+                          "on the real book after fees at the edge "
+                          "analyst's bar before any paper money "
+                          "moves" % (prob, market, edge))
             else:
                 reason = ("analyzer chance %.3f vs market %.3f "
-                          "(edge %+.3f) does not clear the bar"
+                          "(gap %+.3f): the analyzer sees no "
+                          "advantage over the price, so there is "
+                          "no candidate to hand the lane"
                           % (prob, market, edge))
         did = farm.ex(
             "INSERT INTO picker_decisions(platform, market_key, ts,"
@@ -541,6 +568,319 @@ class PickerTeam:
         return {"id": did, "decision": decision, "reason": reason,
                 "analysis_id": analysis.get("id"),
                 "compilation_id": dist.get("compilation_id")}
+
+
+# ------------------------------------------------------------------
+# The lane execution step -- downstream of the pick (Joshua's D1
+# ruling, 2026-12-20: the picker layer is made to work as designed,
+# never retired).
+#
+# PickerTeam PICKS ONLY: a recorded "take" is a candidate, not an
+# order. This step is the missing half of the design: fired from
+# the coordinator cycle (the cycle is the trigger; nothing here
+# runs on its own clock), it hands every recorded take to its
+# platform lane's EXISTING execution path. The lane re-judges the
+# candidate on the current real book, after fees, at the edge
+# analyst's current worker-set bar -- the same gates a direct lane
+# pick must pass. A take that passes trades through the lane's
+# normal paper path (money code, set-aside, records). A take that
+# fails is recorded REFUSED with the lane's own reason, in the
+# lane's own records and in picker_executions. A take too old to
+# judge -- older than FRESH_SECONDS, the freshness the analyzer
+# layer itself uses -- is recorded CLOSED as stale, never traded
+# on a stale pick and never left looking pending forever.
+#
+# Idempotent by the record: picker_executions holds one row per
+# decision (decision_id is its primary key), a take with a row is
+# never handed to a lane twice, and a restarted cycle resumes
+# from the record -- takes with no row are exactly the work left.
+# ------------------------------------------------------------------
+
+def _execution_stopped(farm):
+    """The Emergency Stop, read exactly as the lanes read it:
+    either saved stop flag blocks new entries (TradingHive.
+    is_stopped's own rule)."""
+    trading = getattr(farm, "trading", None)
+    is_stopped = getattr(trading, "is_stopped", None)
+    if callable(is_stopped):
+        try:
+            return bool(is_stopped())
+        except Exception:
+            pass
+    get = getattr(farm, "get_setting", None)
+    return bool(get) and (get("farm_stopped") == "1"
+                          or get("trading_stopped") == "1")
+
+
+def _execute_kalshi_take(farm, take, now):
+    """Hand one Kalshi take to the Kalshi lane's own one-market
+    pass (PickChain.process_kalshi): the lane's recorded window,
+    its latest recorded real order book and its latest live
+    snapshot are the current book it re-judges on, with every
+    gate, the fill recheck and the money code the lane runs for
+    any direct pick. Returns (outcome, reason, pick_id)."""
+    trading = getattr(farm, "trading", None)
+    picks = getattr(trading, "picks", None) if trading else None
+    if picks is None:
+        return ("closed", "The Kalshi lane is not running on this "
+                "farm, so the take had no lane execution path to "
+                "hand it to.", None)
+    ticker = take.get("market_key")
+    window = None
+    try:
+        window = trading.window(ticker)
+    except Exception:
+        window = None
+    if not window:
+        scout = farm.one("SELECT * FROM scout_markets WHERE "
+                         "ticker=?", (ticker,))
+        window = dict(scout) if scout else None
+    if not window:
+        return ("closed", "The Kalshi lane has no window recorded "
+                "for %s, so there is no market left to re-judge on "
+                "a real book." % ticker, None)
+    if window.get("close_ts") and float(window["close_ts"]) <= now:
+        return ("closed", "The Kalshi market %s already closed, "
+                "so the take is closed unexecuted; there is no "
+                "book left to judge it on." % ticker, None)
+    book_row = farm.one(
+        "SELECT * FROM kalshi_orderbooks WHERE ticker=? ORDER BY "
+        "receipt_ts DESC, id DESC LIMIT 1", (ticker,))
+    if not book_row:
+        return ("closed", "The Kalshi lane has no real order book "
+                "recorded for %s, so there was no current book to "
+                "re-judge the take on." % ticker, None)
+    snap_row = farm.one(
+        "SELECT * FROM kalshi_snapshots WHERE ticker=? AND "
+        "source='live' ORDER BY ts DESC, id DESC LIMIT 1",
+        (ticker,))
+    if not snap_row:
+        return ("closed", "The Kalshi lane has no live snapshot "
+                "recorded for %s, so there was no current spot to "
+                "re-judge the take against." % ticker, None)
+    book = {"id": book_row["id"], "ticker": ticker,
+            "receipt_ts": book_row["receipt_ts"],
+            "yes": json.loads(book_row["yes_bids_json"] or "[]"),
+            "no": json.loads(book_row["no_bids_json"] or "[]")}
+    before = {r["id"] for r in farm.q(
+        "SELECT id FROM dynamic_picks WHERE lane IN "
+        "('kalshi','shadow-kalshi') AND symbol=?", (ticker,))}
+    asset = str(window.get("asset") or "BTC").upper()
+    out = picks.process_kalshi(dict(snap_row), dict(window), book,
+                               now, asset=asset)
+    after = [r for r in farm.q(
+        "SELECT * FROM dynamic_picks WHERE lane IN "
+        "('kalshi','shadow-kalshi') AND symbol=? ORDER BY id",
+        (ticker,)) if r["id"] not in before]
+    for r in after:
+        if r.get("state") in ("open", "pending") \
+                and (r.get("dollars") or 0) > 0:
+            return ("executed",
+                    "The Kalshi lane re-judged %s on its recorded "
+                    "real book and took it through its normal "
+                    "paper path: pick %d is %s with $%.2f in."
+                    % (ticker, r["id"], r["state"],
+                       r.get("dollars") or 0.0), r["id"])
+    for r in after:
+        if r.get("state") == "refused":
+            return ("refused",
+                    r.get("reason") or (
+                        "The Kalshi lane refused %s on its "
+                        "recorded real book." % ticker), r["id"])
+    candidate = (out or {}).get("candidate")
+    if candidate is None:
+        existing = farm.one(
+            "SELECT id FROM dynamic_picks WHERE lane IN "
+            "('kalshi','shadow-kalshi') AND symbol=? AND state "
+            "IN ('pending','open') ORDER BY id LIMIT 1", (ticker,))
+        if existing:
+            return ("closed",
+                    "The Kalshi lane already has pick %d pending "
+                    "or open on %s, so this take added nothing; "
+                    "the lane monitors the trade it already has."
+                    % (existing["id"], ticker), existing["id"])
+        return ("closed",
+                "The Kalshi lane judged no new candidate for %s "
+                "on its current book, so the take is closed with "
+                "nothing traded." % ticker, None)
+    why = (candidate.get("data_error")
+           or candidate.get("timeframe_error")
+           or candidate.get("analyst_error"))
+    return ("refused",
+            why or ("The Kalshi lane judged its candidate for %s "
+                    "on the recorded real book and took nothing."
+                    % ticker), None)
+
+
+def _execute_polymarket_take(farm, take, now, lane=None):
+    """Hand one Polymarket take to the Polymarket lane's own
+    one-market execution (PolymarketLane.execute_market): the
+    lane fetches the market and its real CLOB book and runs the
+    same evaluate / intent / paper-create path its poll cycle
+    runs. Returns (outcome, reason, pick_id)."""
+    if lane is None:
+        from .polymarket import PolymarketLane
+        lane = PolymarketLane(farm)
+    out = lane.execute_market(take.get("market_key"), now)
+    return (out.get("outcome") or "closed",
+            out.get("reason") or (
+                "The Polymarket lane recorded no reason for "
+                "market %s." % take.get("market_key")),
+            out.get("pick_id"))
+
+
+def _execute_coins_take(farm, take, now):
+    """Hand one coins take to the coin lane's own saved-scan
+    judging (SpotLanes._judge_scan -- the same entry the lane
+    uses to judge a saved scan, which runs PickChain.
+    coin_candidates through the full chain and starts campaigns
+    only as configured). The candidate is the product's latest
+    saved scan row: the lane's own current read of that coin.
+    Returns (outcome, reason, pick_id)."""
+    spot = getattr(farm, "spot", None)
+    picks = getattr(getattr(farm, "trading", None), "picks", None)
+    if spot is None or picks is None:
+        return ("closed", "The coin lane is not running on this "
+                "farm, so the take had no lane execution path to "
+                "hand it to.", None)
+    product = take.get("market_key")
+    row = farm.one("SELECT * FROM spot_scans WHERE product=? "
+                   "ORDER BY ts DESC, id DESC LIMIT 1", (product,))
+    if not row:
+        return ("closed", "The coin lane has no saved scan for "
+                "%s, so there is no current read to re-judge the "
+                "take on." % product, None)
+    row = dict(row)
+    try:
+        row["detail"] = json.loads(row.get("detail") or "{}")
+    except Exception:
+        row["detail"] = {}
+    before = {r["id"] for r in farm.q(
+        "SELECT id FROM dynamic_picks WHERE lane='coins' AND "
+        "symbol=?", (product,))}
+    result = {}
+    spot._judge_scan([row], float(row.get("ts") or now), now,
+                     spot.settings(), result)
+    after = [r for r in farm.q(
+        "SELECT * FROM dynamic_picks WHERE lane='coins' AND "
+        "symbol=? ORDER BY id", (product,))
+             if r["id"] not in before]
+    for r in after:
+        if r.get("state") in ("open", "pending") \
+                and (r.get("dollars") or 0) > 0:
+            return ("executed",
+                    "The coin lane re-judged its saved scan for "
+                    "%s through the full pick chain and took it: "
+                    "pick %d is %s with $%.2f in."
+                    % (product, r["id"], r["state"],
+                       r.get("dollars") or 0.0), r["id"])
+    for r in after:
+        if r.get("state") == "refused":
+            return ("refused",
+                    r.get("reason") or (
+                        "The coin lane refused %s on its saved "
+                        "scan." % product), r["id"])
+    return ("closed",
+            result.get("reason") or (
+                "The coin lane judged its saved scan for %s and "
+                "opened nothing, so the take is closed with "
+                "nothing traded." % product), None)
+
+
+def execute_picker_takes(farm, now=None, polymarket_lane=None):
+    """The lane execution step for every picker take on record
+    that has not been executed yet. Fired by the coordinator
+    cycle right after the picker teams decide (see
+    coordinator_cycle); it is a worker on that trigger, not a
+    timer of its own. Returns counts and per-take details."""
+    now = time.time() if now is None else now
+    ensure_schema(farm)
+    if _execution_stopped(farm):
+        reason = ("Picker execution waited: the Emergency Stop "
+                  "is on, so no picker take was handed to a lane. "
+                  "The takes stay on the record; any the stop "
+                  "outlasts past their freshness are closed as "
+                  "stale when execution resumes.")
+        try:
+            record_process_event(farm, "picker_execution", "wait",
+                                 reason, now=now)
+        except Exception:
+            pass
+        return {"stopped": True, "executed": 0, "refused": 0,
+                "closed": 0, "details": []}
+    takes = farm.q(
+        "SELECT d.* FROM picker_decisions d LEFT JOIN "
+        "picker_executions e ON e.decision_id=d.id WHERE "
+        "d.decision='take' AND e.decision_id IS NULL ORDER BY "
+        "d.ts, d.id")
+    counts = {"executed": 0, "refused": 0, "closed": 0}
+    details = []
+    for take in takes:
+        age = now - (take.get("ts") or 0)
+        if age > FRESH_SECONDS:
+            outcome, reason, pick_id = (
+                "closed",
+                "This take was recorded %.0f seconds ago, past "
+                "the %d-second freshness the analyzer layer "
+                "itself uses, so it was closed unexecuted rather "
+                "than traded on a stale pick."
+                % (age, FRESH_SECONDS), None)
+        else:
+            try:
+                if take.get("platform") == "kalshi":
+                    outcome, reason, pick_id = \
+                        _execute_kalshi_take(farm, take, now)
+                elif take.get("platform") == "polymarket":
+                    outcome, reason, pick_id = \
+                        _execute_polymarket_take(
+                            farm, take, now, lane=polymarket_lane)
+                elif take.get("platform") == "coins":
+                    outcome, reason, pick_id = \
+                        _execute_coins_take(farm, take, now)
+                else:
+                    outcome, reason, pick_id = (
+                        "closed",
+                        "No lane execution path exists for "
+                        "platform %r, so the take is closed "
+                        "unexecuted." % (take.get("platform"),),
+                        None)
+            except Exception as e:
+                outcome, reason, pick_id = (
+                    "closed",
+                    "The lane execution step failed on this "
+                    "take (%s: %s). The failure is recorded "
+                    "here and in process_events, and the take "
+                    "is closed rather than retried forever or "
+                    "left looking pending."
+                    % (type(e).__name__, e), None)
+                try:
+                    record_process_event(
+                        farm, "picker_execution", "error",
+                        "Picker execution failed on decision %s "
+                        "(%s %s): %s: %s."
+                        % (take.get("id"), take.get("platform"),
+                           take.get("market_key"),
+                           type(e).__name__, e),
+                        platform=take.get("platform"),
+                        market_key=take.get("market_key"),
+                        payload={"decision_id": take.get("id"),
+                                 "error_type": type(e).__name__,
+                                 "error": str(e)}, now=now)
+                except Exception:
+                    pass
+        farm.ex(
+            "INSERT INTO picker_executions(decision_id, ts, "
+            "outcome, reason, pick_id, platform, market_key) "
+            "VALUES(?,?,?,?,?,?,?)",
+            (take["id"], now, outcome, reason, pick_id,
+             take.get("platform"), take.get("market_key")))
+        counts[outcome] = counts.get(outcome, 0) + 1
+        details.append({"decision_id": take["id"],
+                        "platform": take.get("platform"),
+                        "market_key": take.get("market_key"),
+                        "outcome": outcome, "reason": reason,
+                        "pick_id": pick_id})
+    return {"stopped": False, "details": details, **counts}
 
 
 # ------------------------------------------------------------------
@@ -737,6 +1077,28 @@ def coordinator_cycle(farm, now=None):
                              "error": str(e)}, now=now)
             except Exception:
                 pass
+    # The lane execution step (D1, 2026-12-20): this cycle's
+    # takes -- and any earlier take still unexecuted and still
+    # fresh -- are handed to their lanes now, on this cycle's
+    # trigger. Each lane re-judges its take on the current real
+    # book after fees at the edge analyst's bar; the outcome is
+    # recorded in picker_executions, once per decision.
+    try:
+        executions = execute_picker_takes(farm, now)
+    except Exception as e:
+        executions = {"error": "%s: %s" % (type(e).__name__, e)}
+        try:
+            record_process_event(
+                farm, "coordinator_cycle.picker_execution", "error",
+                "The lane execution step for picker takes failed "
+                "in the coordinator cycle: %s: %s. No take was "
+                "marked executed; unexecuted takes stay on the "
+                "record for the next cycle."
+                % (type(e).__name__, e),
+                payload={"error_type": type(e).__name__,
+                         "error": str(e)}, now=now)
+        except Exception:
+            pass
     teams = ensure_pick_teams(farm, now)
     # Every non-Kalshi open pick's own team judges it on this
     # cycle from the analyzer's fresh analysis (Kalshi pick teams
@@ -765,6 +1127,7 @@ def coordinator_cycle(farm, now=None):
                 pass
     return {"compilation_id": compilation["id"],
             "picker_decisions": decisions,
+            "picker_executions": executions,
             "pick_team_checks": checks,
             "summary": compilation["summary"],
             "distributions": distributed, "analyses": analyses,
@@ -855,6 +1218,19 @@ def history_cycle(farm, now=None):
     except Exception as e:
         out["packet_counter_error"] = _record_error(
             "packet_counter_review", e)
+    try:
+        # The campaign-family evidence (the Test A engine
+        # record) enters the book on this pass, the way the
+        # packets do: registered and recorded once, then read
+        # by the opening path.  A farm whose pass has not run
+        # since the evidence shipped simply has no family
+        # record yet and judges as it did before.
+        from . import family_evidence
+        out["family_evidence"] = \
+            family_evidence.ensure_family_evidence(farm, now)
+    except Exception as e:
+        out["family_evidence_error"] = _record_error(
+            "family_evidence", e)
     if evidence_ts is not None:
         # Consume only the evidence this pass was triggered by;
         # anything that lands later stays pending and triggers

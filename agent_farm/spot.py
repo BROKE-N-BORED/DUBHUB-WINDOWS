@@ -47,6 +47,24 @@ def execution_fees():
             "taker": fee_fraction(EXECUTION_FEES, "taker"),
             "maker": fee_fraction(EXECUTION_FEES, "maker")}
 
+
+def _family_stand_down(farm, product, strategy):
+    """The campaign family's measured word on this coin
+    (family_evidence.py): the stand-down verdict when the
+    newest family evidence for the coin's exact variant is
+    proven negative, else None.  Read-only -- the evidence
+    enters the record on the history/records pass, never
+    from the opening path -- and a failure to read it is no
+    evidence, never an invented stand-down."""
+    try:
+        from . import family_evidence
+        verdict = family_evidence.family_verdict(
+            farm, product, strategy)
+    except Exception:
+        return None
+    return verdict if verdict and verdict.get("stood_down") \
+        else None
+
 SPOT_BOOK = "spot-paper"
 ARB_BOOK = "arbitrage-paper"
 COINBASE = "https://api.exchange.coinbase.com"
@@ -1163,6 +1181,17 @@ class SpotLanes:
         qualified, proof_why, _proof = paper_capital_verdict(
             self.farm, variant, "coins")
         if not qualified:
+            # A proven-negative verdict on this campaign
+            # family names its evidence: where the family's
+            # own record stands the variant down, the refusal
+            # of record is the evidence's plain words (the
+            # measured expectancy and trade count), not the
+            # gate's shorthand.
+            if _proof.get("evidence_class") == "proven_negative":
+                fam = _family_stand_down(self.farm, product,
+                                         strategy)
+                if fam:
+                    return refuse(fam["plain"])
             return refuse(proof_why)
         shape = campaign_shape(strategy, scan["atr_pct"])
         if cfg["campaign_money"] < shape["viable_minimum"]:
@@ -1233,7 +1262,39 @@ class SpotLanes:
         move = (horizon["setup_move_pct"] if horizon else
                 learned["setup_move_share"] * (scan.get("atr_pct") or 0.0)
                 * math.sqrt(limit / HOUR))
-        if spread > learned["scan_max_spread_pct"] or move - costs <= 0:
+        # The regime consumer (coin_regime.py): the spot-history
+        # regime packets, read at last by the lane they were
+        # measured for. Where this coin's regime fit never beat
+        # its own base rate out-of-sample and the matching
+        # cell's measured forward return is negative, that
+        # measured headwind joins the costs the move must clear
+        # -- the counter direction only; a proven or neutral
+        # cell changes nothing here, and no reading at all
+        # (too few candles, no packets) judges exactly as
+        # before. The reading rides the campaign's record.
+        regime = None
+        try:
+            from . import coin_regime as _coin_regime
+            regime = _coin_regime.campaign_regime_check(
+                self.farm, product, self.candles(product),
+                limit / 3600.0, costs)
+        except Exception:
+            regime = None
+        extra_demand = (regime or {}).get("extra_demand_pct") or 0.0
+        # The campaign family's own measured record, consulted
+        # here at the fresh recheck (family_evidence.py): while
+        # the newest family evidence for this coin's variant is
+        # proven negative -- the Test A engine record today --
+        # the family stands down and the refusal names the
+        # evidence.  It lifts only when a newer record in the
+        # same series turns positive; no setting, toggle or
+        # timer is read here, and the lane's scans, regime
+        # readings and records keep running either way.
+        fam = _family_stand_down(self.farm, product, strategy)
+        if fam:
+            return refuse(fam["plain"])
+        if spread > learned["scan_max_spread_pct"] \
+                or move - costs - extra_demand <= 0:
             return refuse(
                 "Fresh recheck refused %s: %.3f%% setup move over "
                 "its own %.1f-hour limit against %.3f%% verified "
@@ -1242,10 +1303,16 @@ class SpotLanes:
                 "No longer hold is borrowed. No position, money "
                 "free."
                 % (product, move, limit / 3600.0, costs,
-                   fees["taker"] * 100, fees["maker"] * 100, spread))
+                   fees["taker"] * 100, fees["maker"] * 100, spread)
+                + ((" " + regime["plain"] + " The regime record "
+                    "adds %.3f%% of measured headwind to what the "
+                    "move had to clear." % extra_demand)
+                   if regime and extra_demand > 0 else ""))
         cfg["entry_atr_offset"] = learned["entry_atr_offset"]
         c = make_campaign(product, strategy, cfg, scan, now)
         c["params"]["strategy_variant_id"] = variant
+        if regime:
+            c["params"]["regime_evidence"] = regime
         if horizon:
             c["params"]["horizon_plan"] = horizon
         if strategy != "CYCLE_GRID" and ask > c["params"]["entry_limit"]:

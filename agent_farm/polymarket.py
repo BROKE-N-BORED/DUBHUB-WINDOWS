@@ -331,6 +331,34 @@ CREATE TABLE IF NOT EXISTS polymarket_timing_fit(
 """
 
 
+# Aggregate indexes (v2.4.7, audit §2.6): the candidate-history
+# table had NO index at all, so the edge analyst's collector
+# (ORDER BY ts over the whole table) and every grouped refusal
+# count ran a full scan plus a temp B-tree -- proven with EXPLAIN
+# QUERY PLAN on the 2026-12-18 database copy (23,682 rows there;
+# the live table is far larger). Ensured on every startup like
+# the timing schema, because SCHEMA only runs on a fresh
+# database; the table itself is created lazily, so each statement
+# runs only when the table exists.
+INDEX_SCHEMA = """
+CREATE INDEX IF NOT EXISTS polymarket_candidate_history_ts
+ ON polymarket_candidate_history(ts);
+CREATE INDEX IF NOT EXISTS polymarket_candidate_history_market
+ ON polymarket_candidate_history(market_id, ts);
+"""
+
+
+def _ensure_index_schema(farm):
+    have = farm.db.execute(
+        "SELECT COUNT(*) FROM sqlite_master WHERE type='table' "
+        "AND name='polymarket_candidate_history'").fetchone()[0]
+    if not have:
+        return
+    for statement in INDEX_SCHEMA.split(";"):
+        if statement.strip():
+            farm.db.execute(statement)
+
+
 def _ensure_timing_schema(farm):
     for statement in TIMING_SCHEMA.split(";"):
         if statement.strip():
@@ -356,6 +384,7 @@ def ensure_schema(farm):
                 if statement.strip():
                     farm.db.execute(statement)
         _ensure_timing_schema(farm)
+        _ensure_index_schema(farm)
         farm.db.execute(
             "INSERT OR IGNORE INTO polymarket_state(id) VALUES(1)")
         if not was:
@@ -814,8 +843,11 @@ def derive_timing_fit(farm, now=None):
     duration, bounded to [0.5, 5.0] so pacing can neither burst
     nor stall: a slow machine's requests are already far apart,
     a fast machine's starts space by one typical reply.
-    pace_unit_seconds is the interval plus the non-page 95th
-    percentile -- what one more planned request costs a cycle.
+    pace_unit_seconds is what one more planned request costs a
+    cycle: the longer of the pacing interval and the median
+    request duration (starts are spaced by the interval, and a
+    request blocks for its own duration, so the two overlap --
+    they never add).
     page_limit shrinks the discovery page when a full page's
     measured cost (at the lane's real throughput: bytes per
     market over bytes per second) overruns a quarter of the
@@ -850,10 +882,21 @@ def derive_timing_fit(farm, now=None):
         if len(ds) >= 3:
             classes[cls] = _percentile(ds, 95)
             fit["call_seconds_" + cls] = classes[cls]
-    non_page = [float(r["duration_s"]) for r in ok
-                if r.get("path_class") != "markets_page"]
-    fit["pace_unit_seconds"] = fit["interval_seconds"] + (
-        _percentile(non_page, 95) if len(non_page) >= 3 else p95)
+    # One more planned request costs a cycle the time until the
+    # NEXT request can start: the longer of the pacing interval
+    # and a typical (median) request's own duration, because the
+    # getter blocks for the duration and pacing only ever waits
+    # out the remainder. The old unit added the interval (itself
+    # the median duration) to the non-page 95th percentile, so
+    # one slow class (the by-id lookup) priced EVERY request at
+    # ~27 s and a 42 s window planned exactly one request -- the
+    # closed-market check spent it and discovery never ran, for
+    # twelve hours straight on XP (2026-12-20). Worst cases are
+    # still guarded where they belong: _reserve refuses to START
+    # a call whose own class's 95th-percentile projection misses
+    # the deadline, and the getter's timeout ends any started
+    # call inside the window.
+    fit["pace_unit_seconds"] = max(fit["interval_seconds"], p50)
     pages = [r for r in ok if r.get("path_class") == "markets_page"
              and r.get("bytes") and r.get("items")]
     windows = [float(r["window_s"]) for r in farm.q(
@@ -1142,7 +1185,31 @@ class PolymarketClient:
                     out = self.getter(url)
             except urllib.error.HTTPError as e:
                 outcome = "http_%d" % e.code
-                self._outcome(ledger_id, outcome, e)
+                # Diagnosability (v2.4.7, audit §2.3): a non-429/403
+                # error used to be logged as a bare status code, so
+                # the 2026-12-20 HTTP 422 loop could not be diagnosed
+                # from DUBHUB's own logs at all. Record the endpoint,
+                # the status and a bounded snippet of the venue's
+                # own response body -- on the ledger row (via
+                # _outcome) and on the exception itself, so the
+                # cycle text that reaches the journal carries it.
+                snippet = ""
+                try:
+                    raw_body = e.read()
+                    if raw_body:
+                        snippet = raw_body.decode(
+                            "utf-8", "replace")[:300]
+                except Exception:
+                    snippet = ""
+                detail = ("HTTP %d from %s%s"
+                          % (e.code,
+                             urllib.parse.urlparse(url).netloc,
+                             urllib.parse.urlparse(url).path))
+                if snippet:
+                    detail += ": " + " ".join(snippet.split())
+                e.dubhub_http_detail = detail[:500]
+                self._outcome(ledger_id, outcome,
+                              e.dubhub_http_detail)
                 if e.code not in (429, 403):
                     raise
                 # 429 is a rate limit; 403 here is a block. Both get
@@ -1183,10 +1250,11 @@ class PolymarketClient:
         tag_id is Gamma's own documented filter (the crypto tag,
         resolved once through /tags/slug/crypto and cached), so the
         paper lane sees coin markets instead of only the top-50
-        sports page. offset is Gamma's own pagination, used by the
-        lane to fetch the same discovery breadth in pages sized
-        from the timing record instead of one page that can stall
-        whole.
+        sports page. offset is Gamma's own pagination; since
+        v2.4.6 discovery pages through markets_keyset below, and
+        this plain call remains only for the single crypto-tag
+        page, which is always fetched at offset 0 and never
+        paginates.
         """
         params = {"active": "true", "closed": "false",
                   "limit": max(1, int(limit)), "order": "volume24hr",
@@ -1198,6 +1266,45 @@ class PolymarketClient:
         out = self.get(GAMMA_BASE + "/markets?"
                        + urllib.parse.urlencode(params), deadline_ts)
         return out if isinstance(out, list) else []
+
+    def markets_keyset(self, limit=DEFAULT_MARKET_LIMIT,
+                       deadline_ts=None, cursor=None):
+        """One keyset page of active, open markets, most 24-hour
+        volume first, from Gamma's /markets/keyset endpoint.
+
+        Gamma's plain /markets refuses offset paging past a
+        window: offset=2100 answered HTTP 422 ("offset too large,
+        use /markets/keyset for deeper pagination") -- the error
+        itself names this endpoint. The lane's recorded offset
+        climbed to exactly 2100 on XP (2026-12-20) and every
+        check's first page failed on it forever. Keyset has no
+        such wall. The response shape (verified live 2026-12-20)
+        is {"markets": [...], "next_cursor": "..."}; the NEXT
+        page is requested with that value as the after_cursor
+        parameter (a next_cursor request parameter is silently
+        ignored and returns the first page again). The list is
+        over when a page comes back short or carries no cursor.
+        A stale cursor is a validation error at this boundary
+        (HTTP 422, "invalid cursor"), exactly the class the lane's
+        resumed-page recovery resets from. Returns (markets,
+        next_cursor or None).
+        """
+        params = {"active": "true", "closed": "false",
+                  "limit": max(1, int(limit)), "order": "volume24hr",
+                  "ascending": "false"}
+        if cursor:
+            params["after_cursor"] = str(cursor)
+        out = self.get(GAMMA_BASE + "/markets/keyset?"
+                       + urllib.parse.urlencode(params), deadline_ts)
+        if isinstance(out, list):      # defensive: bare-list shape
+            return out, None
+        if not isinstance(out, dict):
+            return [], None
+        markets = out.get("markets")
+        if not isinstance(markets, list):
+            markets = []
+        nxt = out.get("next_cursor")
+        return markets, (str(nxt) if nxt else None)
 
     def tag_by_slug(self, slug, deadline_ts=None):
         out = self.get(GAMMA_BASE + "/tags/slug/"
@@ -1392,7 +1499,8 @@ class PolymarketLane:
             pass
         return self.client.timing_fit
 
-    def _derived_request_cap(self, now, deadline_ts, caller_max):
+    def _derived_request_cap(self, now, deadline_ts, caller_max,
+                             floor=2):
         """How many requests this cycle may plan: the caller's
         bound, lowered to what the window it was actually
         offered can hold at the measured pace (one planned
@@ -1404,7 +1512,22 @@ class PolymarketLane:
         window = (deadline_ts - now) if deadline_ts else POLL_SECONDS
         if window <= 0:
             return caller_max
-        return max(1, min(int(caller_max), int(window // float(unit))))
+        # The floor is the cycle's own core arithmetic, not a
+        # governing value: a full check is a closed-market lookup
+        # plus the discovery page plus one book for every open
+        # or pending position (the caller passes that count), and
+        # a cap below it lets whichever step runs first starve
+        # the rest outright (XP, 2026-12-20: cap 1, the lookup
+        # spent it and no scan ran for twelve hours; cap 2 after
+        # the first fix, the lookup and the page spent it and the
+        # open positions' books starved instead). The floor only
+        # lets the core calls be ATTEMPTED -- _reserve still
+        # refuses any whose own projected finish misses the
+        # deadline, and the persisted venue budget still bounds
+        # every request that actually starts.
+        floor = max(2, int(floor))
+        return max(min(floor, int(caller_max)),
+                   min(int(caller_max), int(window // float(unit))))
 
     def _page_size(self, market_limit):
         """The discovery page size: the derived fit when there is
@@ -1479,10 +1602,12 @@ class PolymarketLane:
                     **bars):
         """One bounded check: settle, fill, discover, judge, trade.
 
-        At most max_requests network requests, in money-first order:
+        At most max_requests network requests, in this order:
         one closed-market lookup for traded/watched markets (the
-        open pages can never show a result), pending fill books,
-        the general page, the crypto-tag page when paper is on,
+        open pages can never show a result), the general discovery
+        page (the check's core -- fetched before position books so
+        they can never starve it, 2026-12-20), open-position and
+        pending fill books, the crypto-tag page when paper is on,
         then real books for passing candidates before watch-list
         books. None started unless its projected finish is inside
         deadline_ts, none at all while paused or stopped, nothing
@@ -1523,11 +1648,21 @@ class PolymarketLane:
             return result
         before = self._request_count()
         self._refresh_timing_fit(now)
+        # The cycle's core work list, counted from the book
+        # itself: the closed lookup, the discovery page, and one
+        # real book per open or pending position. The derived
+        # cap may plan MORE than this, never less (see
+        # _derived_request_cap).
+        core_floor = 2 + len(self._paper_rows(("open",))) \
+            + len(self._paper_rows(("pending",)))
         max_requests = self._derived_request_cap(
-            now, deadline_ts, max_requests)
+            now, deadline_ts, max_requests,
+            floor=2 if care_only else core_floor)
         stopped = [""]      # a rate limit, or the core page failing
         no_more = [False]   # this check's request room is spent
         fail = ["", ""]     # how the last refused/failed call went
+        http_detail = [""]  # endpoint/status/body of the last HTTP
+        # error, carried from the client (v2.4.7, audit §2.3)
         notes = []          # partial trouble, not a dead lane
         cache = {}
 
@@ -1576,6 +1711,8 @@ class PolymarketLane:
                     fail[0], fail[1] = "error", str(e)
                     notes.append(str(e))
             except urllib.error.HTTPError as e:
+                http_detail[0] = (getattr(e, "dubhub_http_detail", "")
+                                  or "HTTP %d" % e.code)
                 return ("http", e.code), False
             return None, False
 
@@ -1606,7 +1743,13 @@ class PolymarketLane:
                 "AND m.end_ts IS NOT NULL AND m.end_ts<? LIMIT 100",
                 (now,))]
             ids = list(dict.fromkeys(ids + watched))[:100]
-        if ids and remaining() >= (1 if rows_open else 2):
+        # A full check owes discovery one request after this
+        # lookup, so the lookup only runs with at least two left;
+        # a care-only check is the lookup's own job and may spend
+        # its last one. (Before this, with a derived cap of one,
+        # this lookup spent the whole check and the market scan
+        # never ran -- XP, 2026-12-20.)
+        if ids and remaining() >= (1 if care_only else 2):
             page, ok = fetch(lambda: self.client.markets_by_id(
                 ids, deadline_ts))
             if ok and isinstance(page, list):
@@ -1623,15 +1766,109 @@ class PolymarketLane:
                 self._meta("last_closed_check", now)
                 if self._picks():
                     paper["settled"] += self._settle_local(now)
-        # Money already in comes before discovery: every open
+        # Discovery's first page is fetched BEFORE the position
+        # books below (2026-12-20 fix): the scan is this check's
+        # core work, and fetching it after the closed lookup and
+        # the open-position books let those spend the whole
+        # request room first -- on XP the scan then never ran at
+        # all for twelve hours, so no fresh analysis existed and
+        # the open trades could not be managed against current
+        # markets. The page is one request; the books still get
+        # everything after it in the same check, and a page
+        # failure is held (not returned) until the books have had
+        # their turn, then reported exactly as before.
+        page = None
+        page_ok = False
+        page_size = self._page_size(market_limit)
+        next_cursor = None
+        # Persistent discovery position (audit 2026-12-20, carried
+        # into v2.4.4 from the v246 audit build; moved from offset
+        # to keyset in v2.4.6): the scan RESUMES from the cursor
+        # recorded by the last check instead of restarting at the
+        # top of the list. Before the resume existed, every check
+        # re-fetched the same first pages; on a slow connection
+        # the derived request room ran out at the same place every
+        # cycle, so markets past the first pages were never
+        # scanned at all -- hours of "busy" cycles on XP that
+        # judged the same head of the list forever. The position
+        # was an offset then, and Gamma's offset wall deadlocked
+        # it: the recorded offset climbed to exactly 2100, where
+        # /markets answers HTTP 422, and the wrap only fired on an
+        # empty SUCCESSFUL page, never on an error, so every check
+        # failed on its first page forever (XP, 2026-12-20). The
+        # cursor is this lane's own recorded position, not a bar:
+        # it advances by exactly what a check collected and wraps
+        # to the top when a short page or a missing cursor proves
+        # the list ended.
+        start_cursor = self._meta("discovery_cursor") or None
+        # One-time migration: retire the offset position the
+        # pre-keyset lane recorded -- the first keyset check
+        # starts at the top. No other meta is touched, and a
+        # leftover row would be harmless anyway.
+        try:
+            self.farm.ex("DELETE FROM polymarket_meta "
+                         "WHERE key='discovery_offset'")
+        except Exception:
+            pass
+
+        def unpack(raw, ok):
+            """A keyset fetch result -> (markets, next cursor), or
+            (None, None) when the fetch produced no page."""
+            if ok and isinstance(raw, tuple) and len(raw) == 2 \
+                    and isinstance(raw[0], list):
+                return raw[0], raw[1]
+            return None, None
+
+        if not care_only:
+            raw, page_ok = fetch(lambda: self.client.markets_keyset(
+                page_size, deadline_ts, cursor=start_cursor))
+            page, next_cursor = unpack(raw, page_ok)
+            if page is None:
+                page = raw
+            retry_top = False
+            if start_cursor:
+                if isinstance(page, list) and not page:
+                    # The recorded position is past the end of the
+                    # list (it shrank, or the last check ended
+                    # exactly on the boundary): wrap to the top and
+                    # fetch that page as this check's core page
+                    # instead of judging nothing.
+                    retry_top = True
+                elif isinstance(raw, tuple) and len(raw) == 2 \
+                        and raw[0] == "http" \
+                        and isinstance(raw[1], int) \
+                        and 400 <= raw[1] < 500 \
+                        and raw[1] not in (429, 403):
+                    # The venue rejected the resumed position
+                    # itself -- HTTP 422 is Gamma's answer to a
+                    # stale cursor ("invalid cursor"), and it was
+                    # the offset wall's answer too. A recorded
+                    # position can never deadlock the lane again:
+                    # drop it and fetch the top page in this same
+                    # check. A 429 never reaches this branch (the
+                    # client turns it into the timed pause, which
+                    # stands), and network errors keep the behaviour
+                    # they already had.
+                    retry_top = True
+            if retry_top:
+                start_cursor = None
+                raw, page_ok = fetch(
+                    lambda: self.client.markets_keyset(
+                        page_size, deadline_ts, cursor=None))
+                page, next_cursor = unpack(raw, page_ok)
+                if page is None:
+                    page = raw
+        # Money already in: every open
         # trade gets its real book on this check when the existing
         # request budget allows, whether or not discovery happens
         # to list it and whatever its price is.  That one book is
         # both the executable valuation and the planned-sale test.
-        # One request stays reserved for discovery.
+        # (No discovery reserve is held back here any more: the
+        # page was already fetched above, which is exactly why it
+        # moved ahead of these books.)
         booked = set()
         for pick in self._paper_rows(("open",)):
-            if remaining() < 2 or stopped[0]:
+            if remaining() < 1 or stopped[0]:
                 break
             signal = self.farm.one(
                 "SELECT * FROM polymarket_signals WHERE id=?",
@@ -1663,8 +1900,8 @@ class PolymarketLane:
                               "entries are held or Emergency Stop is "
                               "on. No fake money went in.", now)
                 continue
-            if remaining() < 2 or stopped[0]:
-                break       # discovery still gets its one request
+            if remaining() < 1 or stopped[0]:
+                break       # discovery was already fetched above
             signal = self.farm.one(
                 "SELECT * FROM polymarket_signals WHERE id=?",
                 (pick["external_id"],))
@@ -1707,10 +1944,7 @@ class PolymarketLane:
                             now, ok=result["ok"],
                             advance=really_stopped)
             return result
-        page_size = self._page_size(market_limit)
-        page, ok = fetch(lambda: self.client.markets(
-            page_size, deadline_ts), core=True)
-        if not ok or not isinstance(page, list):
+        if not page_ok or not isinstance(page, list):
             result["requests"] = self._request_count() - before
             if not result["status"]:
                 if isinstance(page, tuple):
@@ -1719,6 +1953,11 @@ class PolymarketLane:
                         "Polymarket answered HTTP %s. No retry was "
                         "made; the next scheduled check tries again."
                         % page[1])
+                    if http_detail[0]:
+                        # The venue's own words, so this failure is
+                        # diagnosable from the journal alone.
+                        stopped[0] += " Venue said: " + http_detail[0]
+                        result["http_detail"] = http_detail[0]
                 elif fail[0] == "budget" or no_more[0]:
                     result["status"] = "budget"
                     stopped[0] = fail[1] if fail[0] == "budget" else (
@@ -1738,21 +1977,37 @@ class PolymarketLane:
             return result
         pages = [page]
         # The rest of the discovery breadth, in pages of the
-        # derived size: the first page is the check's core (its
-        # failure failed the check above); later pages are not --
-        # a refusal or error on one is noted by fetch and the
-        # pages already saved still count, so a slow connection
-        # costs breadth, not the whole check.
+        # derived size, following the keyset cursor: the first
+        # page is the check's core (its failure failed the check
+        # above); later pages are not -- a refusal or error on
+        # one is noted by fetch and the pages already saved still
+        # count, so a slow connection costs breadth, not the
+        # whole check.
         collected = len(page)
         while collected < int(market_limit) \
-                and len(page) >= page_size and not stopped[0]:
-            nxt, ok = fetch(lambda: self.client.markets(
-                page_size, deadline_ts, offset=collected))
-            if not ok or not isinstance(nxt, list) or not nxt:
+                and len(page) >= page_size and next_cursor \
+                and not stopped[0]:
+            raw, ok = fetch(lambda: self.client.markets_keyset(
+                page_size, deadline_ts, cursor=next_cursor))
+            nxt, following = unpack(raw, ok)
+            if nxt is None or not nxt:
                 break
             pages.append(nxt)
             collected += len(nxt)
             page = nxt
+            next_cursor = following
+        # Record where discovery stopped, whatever stopped it --
+        # budget, deadline, a short page, or the caller's limit --
+        # so the next check picks up there. A short final page, or
+        # a page with no cursor after it, means the list ended:
+        # the next check starts at the top (an empty stored
+        # cursor reads back as no cursor at all).
+        try:
+            self._meta("discovery_cursor",
+                       "" if len(page) < page_size or not next_cursor
+                       else next_cursor)
+        except Exception:
+            pass    # a lost position write never loses the check
         if paper["on"] and remaining() >= 2 and not stopped[0]:
             tag = self._meta("crypto_tag_id")
             if not tag:
@@ -2217,6 +2472,134 @@ class PolymarketLane:
                      json.dumps(numbers, default=str)))
             self.farm.db.commit()
 
+    def execute_market(self, market_id, now=None):
+        """The lane execution step for ONE picker take
+        (architecture.py, Joshua's D1 ruling 2026-12-20): this
+        market alone, re-judged end to end on its real CLOB book
+        through the same _evaluate / _intent / _create_paper /
+        _fill_pending path poll_cycle runs for its own
+        candidates -- no shortcut around any gate, fee or bar.
+        Returns {"outcome", "reason", "pick_id"}: "executed" (a
+        paper pick was created through the normal path and its
+        fill attempted on this book), "refused" (the lane's own
+        gates said no; the reason is the lane's) or "closed"
+        (the market is gone, so there is nothing to judge)."""
+        now = self.clock() if now is None else now
+        from .control import entries_held, hold_reason
+        if self._stopped():
+            return {"outcome": "refused", "pick_id": None,
+                    "reason": "the Polymarket lane is stopped or "
+                              "switched off, so it took nothing"}
+        if entries_held(self.farm):
+            return {"outcome": "refused", "pick_id": None,
+                    "reason": hold_reason(self.farm)}
+        if not self._paper_enabled():
+            return {"outcome": "refused", "pick_id": None,
+                    "reason": "dynamic paper picks are off, so "
+                              "the Polymarket lane executed "
+                              "nothing"}
+        found = self.client.markets_by_id([market_id])
+        rows = [r for r in (parse_market(m) for m in found or [])
+                if r and r["market_id"] == str(market_id)]
+        if not rows:
+            return {"outcome": "closed", "pick_id": None,
+                    "reason": "the venue no longer returns "
+                              "market %s; it is gone, so there "
+                              "is nothing to re-judge" % market_id}
+        clean, skipped = scan_markets(rows, now)
+        row = (clean + skipped)[0]
+        # The judged market goes on the lane's saved page, as
+        # in poll_cycle: the pick's own crew reads the market's
+        # latest snapshot (open, active, clean) from there.
+        self._save_page([row], now)
+        counts = {}
+        for pick in self._paper_rows():
+            signal = self.farm.one(
+                "SELECT asset FROM polymarket_signals WHERE "
+                "id=?", (pick["external_id"],))
+            if signal:
+                counts[signal["asset"]] = \
+                    counts.get(signal["asset"], 0) + 1
+        open_limit = _max_open_per_coin(self.farm)
+        busy = {asset for asset, n in counts.items()
+                if n >= open_limit}
+        cache = {}
+        cand = self._evaluate(row, now, cache, busy)
+        if cand is None:
+            return {"outcome": "refused", "pick_id": None,
+                    "reason": "the Polymarket lane's model "
+                              "prices crypto threshold markets "
+                              "only; market %s is not one, so "
+                              "the lane cannot take it"
+                              % market_id}
+        if cand.get("verdict") != "candidate":
+            return {"outcome": "refused", "pick_id": None,
+                    "reason": cand.get("reason") or (
+                        "the Polymarket lane refused market %s "
+                        "on its current numbers" % market_id)}
+        index = 0 if cand["side"] == "yes" else 1
+        raw_book = self.client.orderbook(row["token_ids"][index])
+        book = parse_orderbook(raw_book) if raw_book else None
+        if not book:
+            return {"outcome": "refused", "pick_id": None,
+                    "reason": "no real order book came back "
+                              "for market %s, so nothing was "
+                              "taken" % market_id}
+        book_id = self._save_book(row, book, self.clock(),
+                                  index=index)
+        # This check's candidate goes on the lane's record
+        # before any intent, exactly as in poll_cycle: the
+        # pick's own crew reads the candidate verdict from
+        # there, and the tab shows the latest check's truth.
+        self._save_candidates([cand], now)
+        self._register_variant(now)
+        intent, detail = self._intent(cand, book, book_id, now)
+        if not intent:
+            return {"outcome": "refused", "pick_id": None,
+                    "reason": detail}
+        created, skipped_why = self._create_paper([intent], now)
+        if not created:
+            return {"outcome": "refused", "pick_id": None,
+                    "reason": skipped_why[0] if skipped_why else
+                    "capital allocation gave this take $0"}
+        pick_id = created[0]["pick_id"]
+        pick = self.farm.one(
+            "SELECT * FROM dynamic_picks WHERE id=?", (pick_id,))
+        fill_note = ""
+        if pick:
+            try:
+                self._fill_pending(pick, book, now, cache)
+            except Exception as e:
+                fill_note = (" Its fill attempt on that book "
+                             "failed and is recorded: %s: %s."
+                             % (type(e).__name__, e))
+                try:
+                    from .architecture import record_process_event
+                    record_process_event(
+                        self.farm, "polymarket_lane.execute_market",
+                        "error",
+                        "The Polymarket lane's fill attempt for "
+                        "pick %d (picker take on market %s) "
+                        "failed: %s: %s. The pick stands in the "
+                        "lane's record; the failure is recorded "
+                        "here, not swallowed."
+                        % (pick_id, market_id,
+                           type(e).__name__, e),
+                        platform="polymarket",
+                        market_key=str(market_id),
+                        payload={"pick_id": pick_id,
+                                 "error_type": type(e).__name__,
+                                 "error": str(e)}, now=now)
+                except Exception:
+                    pass
+        return {"outcome": "executed", "pick_id": pick_id,
+                "reason": "The Polymarket lane re-judged market "
+                          "%s on its real book and took it "
+                          "through its normal paper path: pick "
+                          "%d created and its fill attempted on "
+                          "that book.%s"
+                          % (market_id, pick_id, fill_note)}
+
     def _register_variant(self, now):
         from .control import ensure_schema as control_schema
         from .control import register_variant
@@ -2253,7 +2636,7 @@ class PolymarketLane:
         ask, depth = asks[0]
         # Band calibration: the graded record in this chance's own
         # probability band corrects the model probability itself
-        # before edge, Kelly and expectancy are figured -- learning
+        # before edge, sizing and expectancy are figured -- learning
         # is not only a bar or a size any more.  No graded record
         # leaves the raw number standing, and says so on the pick.
         try:
@@ -2300,40 +2683,56 @@ class PolymarketLane:
                 why += " Packet counter: " \
                     + (counter.get("plain") or "")
             return None, why
-        fee_share = (row["fee_rate"] or 0.0) * ask * (1.0 - ask)
-        cost = ask + fee_share
-        allowance = float(self._picks().effective_limits()
-                          .get("allowance") or 0.0)
-        kelly = max(0.0, (prob_used - cost) / (1.0 - cost))
-        # Sizing governor (governor.py): this lane's Kelly
-        # fraction is earned by its own graded record -- 0.10 of
-        # full Kelly while its chances are unproven against the
-        # market price, up to 0.25 as they prove out -- times its
-        # drawdown multiplier; a paused lane (cooldown or lockout)
-        # places nothing.  Replaces the flat half Kelly this lane
-        # used before, which fed on the same unproven chances at
-        # five times the unproven fraction.
+        # Sizing comes from the sizing worker (sizing.py), the
+        # one authority for binary pick sizes: it sizes this
+        # pick from the GBM family's own measured record -- its
+        # settled per-dollar returns, shrunk by that record's
+        # own sample size and spread -- against THIS platform's
+        # cash, never the unified allowance.  That is the
+        # governor principle (allocation.py's voice): the worker
+        # that measured the record decides the size, and no
+        # fraction, multiplier or fixed factor of anyone else's
+        # invention is stacked on top.  A family whose measured
+        # record earns no size stands down here, with the
+        # worker's numbers as the refusal.  The governor's
+        # blocked verdict below stays exactly as it was: it is
+        # a protection (cooldown / lockout), not a size.  The
+        # packet counter's size_factor no longer multiplies
+        # anything -- packet evidence reaches size through the
+        # family record its grading helped build, and its
+        # extra_demand on the edge bar above still applies.
         gov = self._governor(now)
         if gov and gov.get("blocked"):
             return None, ("the sizing governor has this lane "
                           "paused -- %s" % (gov.get("reason") or
                                              "protection"))
-        gov_fraction = gov["fraction"] if gov else 0.10
-        gov_multiplier = gov["multiplier"] if gov else 1.0
-        target = gov_fraction * kelly * allowance * gov_multiplier
-        if counter.get("size_factor") is not None \
-                and float(counter["size_factor"]) < 1:
-            # The proven packet counter shrinks this cell's
-            # size to the share of the price its record
-            # justifies (packet_learning.py).
-            target *= float(counter["size_factor"])
-        qty = int(min(depth, target / cost)) if cost else 0
+        fee_per_unit = taker_fee(1, ask, row["fee_rate"],
+                                 row.get("fee_exponent"))
+        if fee_per_unit is None:
+            return None, "fee schedule unknown, so no trade"
+        from . import money as _money
+        platform_cash = _money.cash_available(self.farm.db,
+                                              "polymarket")
+        if platform_cash is None:
+            return None, ("the Polymarket platform account is "
+                          "not started, so no trade")
         minimum = int(math.ceil(book.get("min_order_size")
                                 or row.get("min_order_size") or 1))
+        from . import sizing as _sizing
+        sized = _sizing.size_for(
+            self.farm, lane=LANE, family=PAPER_VARIANT,
+            prob=prob_used, price=ask, fee_per_unit=fee_per_unit,
+            platform_cash=platform_cash, min_qty=minimum, now=now)
+        if not sized.get("sized"):
+            return None, (sized.get("reason")
+                          or "the sizing worker stood this family "
+                          "down on its measured record")
+        qty = int(min(depth, int(sized.get("qty") or 0)))
         if qty < minimum:
-            return None, ("only %d whole shares fit the real depth "
-                          "and half-Kelly size, under the %d "
-                          "share minimum" % (qty, minimum))
+            return None, ("the real book's depth cuts the sized "
+                          "%d shares to %d, under the %d share "
+                          "minimum" % (int(sized.get("qty") or 0),
+                                       qty, minimum))
         fee = taker_fee(qty, ask, row["fee_rate"],
                         row.get("fee_exponent"))
         if fee is None:
@@ -2343,14 +2742,11 @@ class PolymarketLane:
             "asset", "kind", "strike", "days", "robust_edge",
             "yes_prob")}
         numbers.update(coin, book_ask=ask, book_depth=depth,
-                       book_spread=spread, half_kelly_dollars=target,
-                       governor_fraction=gov_fraction,
-                       governor_multiplier=gov_multiplier,
-                       governor_skill=(gov or {}).get("skill"),
-                       governor_drawdown=(gov or {}).get("drawdown"),
+                       book_spread=spread,
                        shares=qty, fee=fee, min_order_size=minimum,
                        band_calibration=band,
-                       model_prob_used=prob_used)
+                       model_prob_used=prob_used,
+                       sizing=sized)
         signal_id = self.farm.ex(
             "INSERT INTO polymarket_signals(ts,market_id,variant_id,"
             "state,side,outcome,token_id,question,asset,kind,strike,"
@@ -2389,9 +2785,10 @@ class PolymarketLane:
             fee_exponent=row.get("fee_exponent"), edge=edge,
             base_edge_bar=_edge_bar(self.farm), model_prob=prob_used,
             claimed_fee_dollars=fee, fee_kind="taker",
-            source="polymarket-clob-book",
-            invalidation="the market resolves; sized at full stake, "
-            "there is no stop on a binary",
+            source="polymarket-clob-book", sizing=sized,
+            invalidation="the market resolves; sized by the "
+            "family's measured record, there is no stop on a "
+            "binary",
             exit_plan="settlement automatically, or a full sale into "
             "a 97c-or-better real bid; planned sells never need "
             "approval"), signal_id

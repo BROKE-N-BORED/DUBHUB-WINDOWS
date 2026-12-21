@@ -3566,6 +3566,26 @@ class TradingHive:
                     self._process_scout_candidate(
                         candidate, LONGER_SERIES, label, now, snap,
                         spot, per)
+                except TimeoutError as e:
+                    # Judging ran past its time budget AFTER this
+                    # market's real book was fetched and recorded
+                    # (2026-12-20): the book check happened, so it
+                    # counts and the ticker rests on its normal
+                    # cooldown instead of being re-judged from
+                    # scratch every cycle and discarding the lane's
+                    # whole day. Judging itself now keeps committed
+                    # slices (picks.evaluate), so what this candidate
+                    # is owed is a fresh judging on a later cycle's
+                    # fresh book -- not an error, and not a retry
+                    # inside this one.
+                    cycle["checked"].add(candidate["ticker"])
+                    stamps[candidate["ticker"]] = now
+                    out["candidates"].append(candidate["ticker"])
+                    out["books"] += 1
+                    out["deferred_candidates"].append(
+                        candidate["ticker"])
+                    out["judging_timed_out"] = str(e)
+                    break
                 except Exception as e:
                     if getattr(e, "budget", False) and out["books"]:
                         # The lane ran on its reserve; extra books are
@@ -3613,6 +3633,13 @@ class TradingHive:
                    "taken to stay paced." if data.get("cursor") else ""))
             if out["error"]:
                 out["detail"] += " " + out["error"]
+            if out.get("judging_timed_out"):
+                out["detail"] += (
+                    " One market's judging ran out of its time "
+                    "budget after its book was checked; that market "
+                    "rests and will be judged fresh on a later "
+                    "cycle, and the judging that did finish stays "
+                    "finished.")
             out["ok"] = not out["error"]
             self.heartbeat("kalshi-longer",
                            "error" if out["error"] else "ok",

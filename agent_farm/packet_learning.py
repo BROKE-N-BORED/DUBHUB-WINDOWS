@@ -127,6 +127,10 @@ def ensure_schema(farm):
 def _packet_version(farm):
     try:
         row = farm.one("SELECT value FROM packets_meta WHERE "
+                       "key='version_v3'")
+        if row:
+            return row["value"]
+        row = farm.one("SELECT value FROM packets_meta WHERE "
                        "key='version_v2'")
         if row:
             return row["value"]

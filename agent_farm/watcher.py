@@ -1147,6 +1147,23 @@ def watcher_cycle(farm, now=None, notifier=None):
         except Exception:
             pass
     counts["cycles"] = int(counts.get("cycles") or 0) + 1
+    # Cycle watchdog (v2.4.7, audit §2.4): the 2026-12-20 stall
+    # (17:27-17:55, SIGTERM-resistant) left no record of WHERE the
+    # cycle stopped -- only a gap noticed afterwards. Each cycle
+    # now writes its start here first and stamps its finish at the
+    # end; a cycle that starts and never finishes leaves an open
+    # row with its exact start time, so the next stall is
+    # self-evident in the record instead of inferred from a gap.
+    cycle_log_id = None
+    try:
+        farm.ex("CREATE TABLE IF NOT EXISTS watcher_cycle_log("
+                "id INTEGER PRIMARY KEY, started REAL, finished REAL, "
+                "status TEXT DEFAULT '')")
+        cycle_log_id = farm.ex(
+            "INSERT INTO watcher_cycle_log(started) VALUES(?)", (now,))
+        counts["cycle_started_ts"] = now
+    except Exception:
+        cycle_log_id = None
     gap_text = ("" if not gap else
                 " Gap of about %d minutes before this check (computer "
                 "off, asleep, or the watcher not running); no "
@@ -1182,8 +1199,26 @@ def watcher_cycle(farm, now=None, notifier=None):
                     from agent_farm.architecture import (
                         coordinator_cycle)
                 coordinator_cycle(farm, now)
-            except Exception:
-                pass
+            except Exception as e:
+                # Never silent (v2.4.7, audit §4.3): a dead
+                # coordinator used to be swallowed here, so the
+                # watcher quietly fell back to the recording poll
+                # alone and its heartbeat still read ok. The
+                # failure is now in this cycle's counts and detail
+                # and on the coordinator's own heartbeat row, where
+                # the monitor reads lane errors.
+                coordinator_error = "%s: %s" % (type(e).__name__, e)
+                counts["coordinator_error"] = coordinator_error
+                try:
+                    farm.trading.heartbeat(
+                        "coordinator", "error",
+                        "Coordinator cycle failed (%s). The watcher "
+                        "fell back to the recording poll alone for "
+                        "this check." % coordinator_error,
+                        {"error": coordinator_error},
+                        now=now, ok=False)
+                except Exception:
+                    pass
             _refresh_pause(farm)
             _poll_t0 = time.monotonic()
             r = farm.trading.recording_poll(now=now)
@@ -1219,6 +1254,11 @@ def watcher_cycle(farm, now=None, notifier=None):
                           "Next check in a minute."
                           + (" Lane problem: " + "; ".join(errors)
                              if errors else ""))
+    if counts.get("coordinator_error"):
+        # The coordinator failure stays visible in the watcher's
+        # own heartbeat text too, not only in counts (v2.4.7).
+        detail += (" Coordinator problem: %s."
+                   % counts["coordinator_error"])
     if stopped and polled:
         # Emergency Stop blocks what is new inside the trading
         # check; this poll exists so open trades are never abandoned.
@@ -1253,6 +1293,14 @@ def watcher_cycle(farm, now=None, notifier=None):
             counts["real_exits"] = real_summary.get("exits_sent", 0)
     except Exception:
         pass
+    if cycle_log_id is not None:
+        try:
+            farm.ex("UPDATE watcher_cycle_log SET finished=?, "
+                    "status=? WHERE id=?",
+                    (time.time(), status, cycle_log_id))
+            counts["cycle_finished_ts"] = time.time()
+        except Exception:
+            pass
     farm.trading.heartbeat("watcher", status, detail, counts,
                            now=now, ok=ok)
     return {"ts": now, "status": status, "ok": ok, "polled": polled,
