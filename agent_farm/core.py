@@ -44,7 +44,7 @@ from .swarm import Swarm
 from .trading import TradingHive
 
 APP_NAME = "DUBHUB"
-VERSION = "2.4.8"
+VERSION = "2.4.10"
 
 TEMPLATE_EXTS = {".als", ".alp", ".adg", ".adv", ".alc", ".wav", ".aif",
                  ".aiff", ".mp3", ".flac", ".mid", ".midi", ".fxp", ".zip",
