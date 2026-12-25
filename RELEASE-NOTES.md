@@ -1,4 +1,4 @@
-DUBHUB for Windows v2.4.9
+DUBHUB for Windows v2.4.12
 
 One coordinator with a hive under it, on your own Windows computer. It checks Kalshi, coins, Polymarket and price gaps by itself, tests trades with fake money, records and grades everything, and does real file work you give it.
 
@@ -6,13 +6,20 @@ Paper by default. Real-money mode is built in and stays off until it is delibera
 
 ## Install
 
-Download DUBHUB-Setup-v2.4.9.exe and double-click it. No terminal. It installs the program, its icon, and the background watcher setup (the watcher starts turned off — the Settings switch turns it on). Then open DUBHUB from the Start menu or the desktop shortcut. Your existing paper accounts and records carry over.
+Download DUBHUB-Setup-v2.4.12.exe and double-click it. No terminal. It installs the program, its icon, and the background watcher setup (the watcher starts turned off — the Settings switch turns it on). Then open DUBHUB from the Start menu or the desktop shortcut. Your existing paper accounts and records carry over.
 
-Installer SHA-256: f894e284b04cb048c77439adb58a9c81c3c94d454625fbed7dd9e4de5eda06d9
+Installer SHA-256: ac96c8552c7be383f8b0800e100749be28a49bcd1f8551893c8fdac212f3f89a
 
 ## What's in this version
 
-New in v2.4.9 (the exact same program as the Linux edition) — a documentation-only release:
+New in v2.4.12 (the exact same program as the Linux edition) — the binary lanes can earn their way back in:
+- The sizing worker's family record let a family's settled live record govern whenever any live sample existed, so a family whose record's lower bound sat at or below zero stood down, placed nothing, and its record could never change — a permanent $0 by construction. The escape hatch was dead twice over: the per-dollar proof branch fired only for a family with no live samples at all, and the marker a proof record needs was written by no writer in the program. Both halves are fixed: the proof book now has its per-dollar writer (a genuine replay or live-forward test recorded as the per-dollar sample it actually measured, with the bound computed by the sizing worker's own estimator), and the hand-off now works — while a family's live bound is not positive, a per-dollar proof record with a positive lower bound governs at proof size so the family rebuilds a live record; the live record takes over again the moment its own bound turns positive. No edge is invented: a family with no positive per-dollar proof record stands down exactly as before, and on the current book that is still every binary family.
+
+Carried in from v2.4.10 and v2.4.11 (no standalone Windows builds of those two; their changes live inside this one):
+- v2.4.11: the coordinator stopped dying on a stale snapshot — when a records-keeper commit lands mid-compile, the coordinator now rolls back and runs the pass once more from the fresh snapshot, with the recovery written to the record.
+- v2.4.10: the records keeper's storage slices can catch up again — slice sizes now fit in both directions from the measured record and a pass keeps slicing while a backlog remains; the duplicate sweep's gate no longer demands a full-database check that could never finish on a large record.
+
+New in v2.4.9 — a documentation-only release:
 - The built-in changelog shipped inside the v2.4.8 package carried a wrong figure in its proof notes: it said the sizing worker's proven-positive fixture record sized $9.31, where the shipped test actually asserts $3.57 (7 contracts) on $94.185 of platform cash. This release corrects that figure. No program code changed from v2.4.8 — only the version strings and this changelog correction.
 
 Carried in from v2.4.8 (there was no standalone Windows v2.4.8 build; its changes live inside this one):

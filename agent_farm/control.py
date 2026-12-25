@@ -416,6 +416,79 @@ def record_proof(farm, variant_id, oos_trades, expectancy_after_costs,
          fee_schedule_version, notes))
 
 
+def record_per_dollar_proof(farm, variant_id,
+                            per_dollar_returns,
+                            expected_dollars_per_day,
+                            max_drawdown_dollars=None,
+                            worst_loss_dollars=None,
+                            beats_cash=False,
+                            beats_market_baseline=False,
+                            data_snapshot_id="",
+                            fee_schedule_version="",
+                            notes="", now=None):
+    """Append one genuine out-of-sample PER-$ proof record --
+    the writer the sizing worker's proof path reads.
+
+    ``per_dollar_returns`` is the replay's own measured
+    sample: one number per out-of-sample trade, profit per
+    $1 staked after fees -- the same unit the sizing worker
+    computes from a family's settled live picks.  The
+    expectancy recorded is the sample's mean and the lower
+    bound is its one-sided Student-t 0.95 bound, computed
+    here with the sizing worker's own estimator
+    (sizing.t_critical_95), so a per-$ record's bound means
+    exactly what a live record's bound means.  The unit is
+    stated in the notes with the sizing worker's own marker
+    (sizing.PER_DOLLAR_MARKER), so writer and reader agree by
+    construction; the per-trade writers (shadow's and
+    family_evidence's records) never carry it, because their
+    unit is dollars a trade, not per $1, and the sizing
+    worker must never read one as the other.
+
+    Callers own the honesty of the sample: it must be a real
+    out-of-sample replay or live-forward test of this exact
+    variant, after the program's own fees.  This writer
+    computes the bound from the sample and nothing else; it
+    never fills a number in.  A sample under two has no
+    spread and no bound exists -- the same arithmetic the
+    live record is judged by -- so it is refused here rather
+    than written as a sizing record that could never govern;
+    record_proof above remains the writer for the book's
+    other units and readers.
+    """
+    import math
+
+    from .sizing import PER_DOLLAR_MARKER, t_critical_95
+    returns = [float(x) for x in per_dollar_returns]
+    n = len(returns)
+    if n < 2:
+        raise ValueError(
+            "A per-$ proof record needs at least two measured "
+            "out-of-sample returns: a sample of %d has no "
+            "spread, so no lower bound exists to record."
+            % n)
+    mean = sum(returns) / n
+    var = sum((x - mean) ** 2 for x in returns) / (n - 1)
+    std = math.sqrt(var)
+    lower = mean - t_critical_95(n - 1) * std / math.sqrt(n)
+    unit = ("Unit: %s -- returns per $1 staked after fees, "
+            "measured out of sample; the lower bound is the "
+            "one-sided Student-t 0.95 bound of this sample, "
+            "computed with the sizing worker's estimator."
+            % PER_DOLLAR_MARKER)
+    full_notes = ((notes.strip() + " ") if notes else "") + unit
+    return record_proof(
+        farm, variant_id, n, mean, lower,
+        expected_dollars_per_day,
+        max_drawdown_dollars=max_drawdown_dollars,
+        worst_loss_dollars=worst_loss_dollars,
+        beats_cash=beats_cash,
+        beats_market_baseline=beats_market_baseline,
+        data_snapshot_id=data_snapshot_id,
+        fee_schedule_version=fee_schedule_version,
+        notes=full_notes, now=now)
+
+
 def candidate_variant(c):
     """The exact variant a candidate would trade, named by its
     producer or derived the same way the producers name it."""

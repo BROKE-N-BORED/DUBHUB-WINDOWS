@@ -58,6 +58,7 @@ platform/market data (saved by the paced lanes)
   -> PickTeam per pick watches and manages what was picked.
 """
 import json
+import sqlite3
 import time
 
 PLATFORMS = ("kalshi", "polymarket", "coins")
@@ -1009,6 +1010,13 @@ def ensure_pick_teams(farm, now=None):
 # The cycles that run the flow.
 # ------------------------------------------------------------------
 
+def _locked_error(e):
+    """The same locked/busy test Farm.ex uses: the error text is
+    all SQLite gives back for a held writer or a stale snapshot."""
+    msg = str(e).lower()
+    return "locked" in msg or "busy" in msg
+
+
 def coordinator_cycle(farm, now=None):
     """One full coordinator pass: compile (all platforms, all
     trades) -> distribute (analyzer teams + pickers + history
@@ -1016,7 +1024,29 @@ def coordinator_cycle(farm, now=None):
     from the distribution and its own saved data -> every open
     pick has its own team. Throttled so the app window and the
     watcher can both call it and only one pass runs per minute.
-    Returns the compilation, or {'skipped': ...}."""
+    Returns the compilation, or {'skipped': ...}.
+
+    Stale-snapshot recovery (v2.4.11): the records keeper works
+    from its OWN Farm and connection (watcher._records_loop), so
+    its commits are not serialized with this connection. When a
+    keeper commit lands while this pass is reading, the snapshot
+    this connection is compiling from goes stale and the pass's
+    next write fails SQLITE_BUSY_SNAPSHOT ("database is
+    locked") at once -- busy_timeout never applies to it, and
+    Farm.ex cannot retry a write inside a transaction it does
+    not own (see the note on Farm.ex). The transaction is
+    doomed, but the pass is not: this cycle rolls the doomed
+    transaction back and runs the pass ONCE more from the fresh
+    snapshot. One retry is the whole bound -- the rollback
+    guarantees the retry starts from the newest committed
+    snapshot, so a second failure needs a second, independent
+    collision inside the retry's own window; if that happens the
+    error surfaces exactly as it always has (the caller records
+    it as this cycle's coordinator error) and the next minute's
+    cycle is the standing backstop. The retry, its recovery and
+    its failure are all written to the process-event record, and
+    a recovered pass carries 'snapshot_recovery' in its result,
+    so the recovery is visible, never silent."""
     now = time.time() if now is None else now
     ensure_schema(farm)
     try:
@@ -1028,6 +1058,96 @@ def coordinator_cycle(farm, now=None):
         return {"skipped": "the coordinator compiled %.0fs ago; "
                            "its snapshot is still the live one"
                            % (now - last)}
+    try:
+        return _coordinator_pass(farm, now)
+    except sqlite3.OperationalError as e:
+        if not _locked_error(e):
+            raise
+        first_error = "%s: %s" % (type(e).__name__, e)
+        # The failed pass may have committed part of its work
+        # before the doomed write (each Farm.ex write commits on
+        # its own); those rows stay on the record, and the retry
+        # compiles a fresh compilation of its own rather than
+        # pretending the partial one never happened.
+        try:
+            farm.db.rollback()
+        except Exception:
+            pass
+        try:
+            record_process_event(
+                farm, "coordinator_cycle.snapshot_retry", "retrying",
+                "The coordinator pass hit a stale snapshot "
+                "(%s): a commit from the records keeper's own "
+                "connection landed inside the compile window, so "
+                "the pass's write could not upgrade its read "
+                "snapshot. The doomed transaction was rolled "
+                "back and the pass is running once more from "
+                "the fresh snapshot." % first_error,
+                payload={"error": first_error, "attempt": 1},
+                now=now)
+        except Exception:
+            pass
+        try:
+            result = _coordinator_pass(farm, now)
+        except sqlite3.OperationalError as e2:
+            if _locked_error(e2):
+                # The retry's transaction is doomed the same way
+                # the first attempt's was; end it before writing
+                # the failure record, or the record's own write
+                # faces the same stale snapshot and the failure
+                # goes unrecorded exactly when it matters.
+                try:
+                    farm.db.rollback()
+                except Exception:
+                    pass
+                try:
+                    record_process_event(
+                        farm, "coordinator_cycle.snapshot_retry",
+                        "failed",
+                        "The coordinator pass hit a stale "
+                        "snapshot again on its fresh-snapshot "
+                        "retry (%s: %s). The failure is NOT "
+                        "hidden: it surfaces as this cycle's "
+                        "coordinator error, exactly as it did "
+                        "before v2.4.11, and the next cycle tries "
+                        "again." % (type(e2).__name__, e2),
+                        payload={"error": "%s: %s"
+                                          % (type(e2).__name__, e2),
+                                 "attempt": 2,
+                                 "first_error": first_error},
+                        now=now)
+                except Exception:
+                    pass
+            raise
+        result["snapshot_recovery"] = {
+            "error": first_error, "attempts": 2,
+            "basis": "the first pass's snapshot went stale under "
+                     "a records-keeper commit; the pass was "
+                     "rolled back and re-run once from the fresh "
+                     "snapshot"}
+        try:
+            record_process_event(
+                farm, "coordinator_cycle.snapshot_retry",
+                "recovered",
+                "The coordinator pass recovered on its "
+                "fresh-snapshot retry after the stale-snapshot "
+                "failure (%s). The compilation in this cycle's "
+                "result is the retry's, compiled from the "
+                "newest committed record." % first_error,
+                payload={"error": first_error, "attempt": 2,
+                         "compilation_id":
+                             result.get("compilation_id")},
+                now=now)
+        except Exception:
+            pass
+        return result
+
+
+def _coordinator_pass(farm, now):
+    """The pass itself, exactly as coordinator_cycle ran it
+    before v2.4.11: throttle stamp, compile, distribute, refresh,
+    decide, execute, team. coordinator_cycle owns the throttle
+    decision and the stale-snapshot recovery around it."""
     farm.set_setting("coord_last_compile", str(now))
     compiler = CoordinatorCompiler(farm)
     compilation = compiler.compile(now)

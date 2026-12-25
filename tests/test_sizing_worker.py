@@ -189,24 +189,34 @@ class ProvenPositiveProofTests(unittest.TestCase):
         self.assertGreater(out["dollars"], 0.0)
         self.assertLess(out["dollars"], 94.185)
 
-    def test_live_samples_govern_over_proof(self):
-        # Two live settled losers arrive: the live record now
-        # governs (n=2, both -$1.00 a dollar) and the size
-        # stands down, proof record notwithstanding -- it is
-        # still reported alongside.
+    def test_live_losers_fall_back_to_proof(self):
+        # v2.4.12: two live settled losers arrive (n=2, both
+        # -$1.00 a dollar, bound -$1.00).  Before v2.4.12 the
+        # live record governed whenever it existed and the
+        # family was sealed at $0 forever; now a live record
+        # whose own bound is not positive falls back to the
+        # family's per-$ proof record, which governs until
+        # the live record's own bound turns positive.  The
+        # live record still rides along in the audit.
         add_pick(self.farm, 11, LANE, self.VARIANT, 10, 0.5,
                  0.0, -5.0)
         add_pick(self.farm, 12, LANE, self.VARIANT, 10, 0.5,
                  0.0, -5.0)
         rec = sizing.family_record(self.farm, LANE, self.VARIANT)
         self.assertEqual(rec["live_n"], 2)
-        self.assertAlmostEqual(rec["mean"], -1.0)
+        self.assertEqual(rec["source"], "proof")
+        self.assertAlmostEqual(rec["live"]["mean"], -1.0)
+        self.assertAlmostEqual(rec["live"]["mu_adj"], -1.0)
+        self.assertAlmostEqual(rec["mu_adj"], 0.0380)
         self.assertIsNotNone(rec["proof"])
         out = sizing.size_for(
             self.farm, lane=LANE, family=self.VARIANT,
             prob=0.62, price=0.50, fee_per_unit=0.01,
             platform_cash=94.185, min_qty=5)
-        self.assertEqual(out["dollars"], 0.0)
+        self.assertTrue(out["sized"], out["reason"])
+        self.assertAlmostEqual(out["edge_used"], 0.0380)
+        self.assertEqual(out["qty"], 7)
+        self.assertAlmostEqual(out["dollars"], 3.57, places=6)
 
 
 class NonPerDollarProofTests(unittest.TestCase):

@@ -19,12 +19,27 @@ and nothing else:
 * The family record is the per-dollar returns (profit per
   dollar staked, after fees, cost counted exactly the way
   allocation._pick_cost counts it) of the family's settled
-  picks on its own lane, plus -- when the family has no live
-  samples yet -- a per-$ proof record from the program's own
-  proof book (strategy_proof_records; a record counts as a
-  per-$ sizing record only when its notes say so, because
-  family_evidence's per-trade campaign records are a
-  different unit and are not read here).
+  picks on its own lane.  A per-$ proof record from the
+  program's own proof book (strategy_proof_records; a record
+  counts as a per-$ sizing record only when its notes say
+  so, because family_evidence's per-trade campaign records
+  are a different unit and are not read here) stands as the
+  record whenever the live record cannot: when the family
+  has no live samples yet, and -- since v2.4.12 -- when its
+  live record's own lower bound is not positive, so a family
+  whose live record went negative is not sealed at $0
+  forever by the very stand-down that record earned.  The
+  live record governs again the moment its own bound turns
+  positive.  Which record governs is a pure function of the
+  two records' current numbers -- no latch, no state, no
+  timer -- and at the crossing the live-governed size tends
+  to $0 along with the bound itself, so the hand-off cannot
+  flap between two real sizes.  Per-$ proof records are
+  written by control.record_per_dollar_proof, which computes
+  the bound from the replay's own per-$ sample with this
+  module's estimator; no other writer's notes carry the
+  marker, and a proof record whose lower bound is not
+  positive governs nothing.
 * The record is trusted only up to its lower bound:
   mu_adj = mean - t(0.95, n-1) * std / sqrt(n), the
   one-sided Student-t lower confidence bound of the
@@ -205,15 +220,28 @@ def family_record(farm, lane, family, now=None):
     picks' per-dollar returns on its own lane, and the lower
     bound that record earns.
 
-    Live samples govern whenever they exist.  With no live
-    samples, a per-$ proof record carrying a lower bound
-    stands as the record (its expectancy as the mean, its
-    lower bound as mu_adj, its out-of-sample trade count as
-    n, no spread -- the replay already folded its spread
-    into the bound).  Either way the proof summary rides
-    along under "proof" when the newest proof record is a
-    per-$ record.  mu_adj is None when no bound exists: a
-    live sample under two, or nothing measured at all.
+    The live record governs whenever its own lower bound is
+    positive.  When it is not -- no live samples, a sample
+    under two (no bound exists), or a bound at or below zero
+    -- a per-$ proof record with a positive lower bound
+    stands as the record instead (its expectancy as the
+    mean, its lower bound as mu_adj, its out-of-sample trade
+    count as n, no spread -- the replay already folded its
+    spread into the bound), so the family can place
+    proof-sized trades and rebuild a live record; the live
+    record takes over again the moment its own bound turns
+    positive.  Governance is a pure function of the two
+    records' current numbers (the audit dict says which
+    governed under "source", and carries the live record's
+    own numbers under "live" either way) -- there is no
+    latch or state to flap, and at the crossing the
+    live-governed size tends to $0 along with the bound
+    itself.  When neither record earns a size, the top-level
+    numbers mirror the live record if there is one, else the
+    proof record, exactly as the stand-down reasons have
+    always quoted them.  mu_adj is None when no bound
+    exists: a live sample under two with no proof record
+    behind it, or nothing measured at all.
     """
     now = time.time() if now is None else now
     rows = []
@@ -235,36 +263,95 @@ def family_record(farm, lane, family, now=None):
                 wins += 1
     live_n = len(returns)
     proof = _proof_summary(_newest_proof(farm, family))
-    rec = {"family": family, "lane": lane, "live_n": live_n,
-           "proof": proof}
+    live = None
+    live_plain = None
     if live_n:
         n = live_n
         mean = sum(returns) / n
-        rec.update({"n": n, "wins": wins,
-                    "win_rate": round(wins / n, 6),
-                    "mean": round(mean, 6)})
+        live = {"n": n, "wins": wins,
+                "win_rate": round(wins / n, 6),
+                "mean": round(mean, 6), "std": None,
+                "mu_adj": None}
         if n >= 2:
             var = sum((x - mean) ** 2 for x in returns) \
                 / (n - 1)
             std = math.sqrt(var)
             mu_adj = mean - t_critical_95(n - 1) \
                 * std / math.sqrt(n)
-            rec.update({"std": round(std, 6),
-                        "mu_adj": round(mu_adj, 6)})
-            rec["plain"] = (
+            live.update({"std": round(std, 6),
+                         "mu_adj": round(mu_adj, 6)})
+            live_plain = (
                 "%s on %s: %d settled picks, %d wins (%.0f%%), "
                 "%s a dollar after fees on average, spread "
                 "%s a dollar, lower bound %s a dollar."
                 % (family, lane, n, wins, 100.0 * wins / n,
-                   _usd(rec["mean"]), _usd(rec["std"]),
-                   _usd(rec["mu_adj"])))
+                   _usd(live["mean"]), _usd(live["std"]),
+                   _usd(live["mu_adj"])))
         else:
-            rec.update({"std": None, "mu_adj": None})
-            rec["plain"] = (
+            live_plain = (
                 "%s on %s: 1 settled pick (%s a dollar after "
                 "fees). A sample of one has no spread, so no "
                 "lower bound exists and no size is earned."
-                % (family, lane, _usd(rec["mean"])))
+                % (family, lane, _usd(live["mean"])))
+    rec = {"family": family, "lane": lane, "live_n": live_n,
+           "proof": proof, "live": live, "source": "none"}
+    live_bound = live["mu_adj"] if live else None
+    proof_bound = proof["expectancy_lower_bound"] \
+        if proof else None
+    if live_bound is not None and live_bound > 0:
+        rec.update({"n": live["n"], "wins": live["wins"],
+                    "win_rate": live["win_rate"],
+                    "mean": live["mean"], "std": live["std"],
+                    "mu_adj": live["mu_adj"]})
+        rec["source"] = "live"
+        rec["plain"] = live_plain
+        return rec
+    if proof is not None and proof_bound is not None \
+            and proof_bound > 0:
+        rec.update({
+            "n": proof["oos_trades"], "wins": None,
+            "win_rate": None,
+            "mean": proof["expectancy_after_costs"],
+            "std": None,
+            "mu_adj": proof["expectancy_lower_bound"]})
+        rec["source"] = "proof"
+        if not live_n:
+            rec["plain"] = (
+                "%s on %s: no settled picks of its own yet; "
+                "it stands on its per-$ proof record: %d "
+                "out-of-sample trades, %s a dollar after "
+                "fees, lower bound %s a dollar."
+                % (family, lane, proof["oos_trades"],
+                   _usd(rec["mean"]), _usd(rec["mu_adj"])))
+        else:
+            if live_bound is not None:
+                live_clause = (
+                    "%d settled picks, %s a dollar after fees "
+                    "on average, lower bound %s a dollar"
+                    % (live_n, _usd(live["mean"]),
+                       _usd(live_bound)))
+            else:
+                live_clause = (
+                    "1 settled pick (%s a dollar after fees); "
+                    "a sample of one has no lower bound"
+                    % _usd(live["mean"]))
+            rec["plain"] = (
+                "%s on %s: its own settled record earns no "
+                "size (%s), so it stands on its per-$ proof "
+                "record: %d out-of-sample trades, %s a dollar "
+                "after fees, lower bound %s a dollar. The "
+                "proof record governs until the live record's "
+                "own lower bound turns positive."
+                % (family, lane, live_clause,
+                   proof["oos_trades"], _usd(rec["mean"]),
+                   _usd(rec["mu_adj"])))
+        return rec
+    if live is not None:
+        rec.update({"n": live["n"], "wins": live["wins"],
+                    "win_rate": live["win_rate"],
+                    "mean": live["mean"], "std": live["std"],
+                    "mu_adj": live["mu_adj"]})
+        rec["plain"] = live_plain
         return rec
     if proof is not None \
             and proof["expectancy_lower_bound"] is not None:
@@ -274,6 +361,7 @@ def family_record(farm, lane, family, now=None):
             "mean": proof["expectancy_after_costs"],
             "std": None,
             "mu_adj": proof["expectancy_lower_bound"]})
+        rec["source"] = "proof"
         rec["plain"] = (
             "%s on %s: no settled picks of its own yet; it "
             "stands on its per-$ proof record: %d "
@@ -345,7 +433,7 @@ def size_for(farm, *, lane, family, prob, price, fee_per_unit,
         return out
     if mu_adj <= 0:
         if rec["live_n"]:
-            out["reason"] = (
+            reason = (
                 "%s on %s stands down on its measured record: "
                 "%d settled picks, %s a dollar after fees on "
                 "average, but the record's own spread (%s a "
@@ -353,6 +441,23 @@ def size_for(farm, *, lane, family, prob, price, fee_per_unit,
                 "so no size is earned"
                 % (family, lane, rec["n"], _usd(rec["mean"]),
                    _usd(rec["std"]), _usd(mu_adj)))
+            proof = rec["proof"]
+            if proof is not None:
+                if proof["expectancy_lower_bound"] is not None:
+                    reason += (
+                        " Its per-$ proof record over %d "
+                        "out-of-sample trades puts its lower "
+                        "bound at %s a dollar, so it earns no "
+                        "size either."
+                        % (proof["oos_trades"],
+                           _usd(proof[
+                               "expectancy_lower_bound"])))
+                else:
+                    reason += (
+                        " Its per-$ proof record states no "
+                        "lower bound, so it earns no size "
+                        "either.")
+            out["reason"] = reason
         else:
             out["reason"] = (
                 "%s on %s stands down on its measured record: "
@@ -389,9 +494,24 @@ def size_for(farm, *, lane, family, prob, price, fee_per_unit,
         return out
     dollars = round(qty * unit_cost, 6)
     out.update({"sized": True, "dollars": dollars, "qty": qty})
-    basis = ("%d settled picks" % rec["n"]) if rec["live_n"] \
-        else ("a per-$ proof record over %d out-of-sample "
-              "trades" % rec["n"])
+    if rec["source"] == "live":
+        basis = "%d settled picks" % rec["n"]
+    elif rec["live_n"]:
+        live = rec["live"] or {}
+        if live.get("mu_adj") is not None:
+            live_clause = ("lower bound %s a dollar"
+                           % _usd(live["mu_adj"]))
+        else:
+            live_clause = "no lower bound (a sample of one)"
+        basis = ("a per-$ proof record over %d out-of-sample "
+                 "trades -- the family's own settled record "
+                 "(%d picks, %s) earns no size, so the proof "
+                 "record governs until the live record's own "
+                 "bound turns positive"
+                 % (rec["n"], rec["live_n"], live_clause))
+    else:
+        basis = ("a per-$ proof record over %d out-of-sample "
+                 "trades" % rec["n"])
     out["reason"] = (
         "sized on the family's measured record (%s, lower "
         "bound %s a dollar): this pick's fee-exact edge is "
