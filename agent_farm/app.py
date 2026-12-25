@@ -1263,6 +1263,7 @@ class Window(QMainWindow):
         self.lane_filter = "all"
         self.refresh_timings = {}
         self._state_thread = None
+        self._reset_thread = None
         self.trade_thread = None
         self.job_thread = None
         self.swarm_thread = None
@@ -3062,6 +3063,27 @@ class Window(QMainWindow):
         inner.addLayout(row)
         lay.addWidget(frame)
 
+        frame, inner = _card(margins=(14, 6, 14, 7))
+        inner.addWidget(_text("Start fresh", "cardTitle"))
+        self.reset_label = _text(
+            "Hard reset wipes the whole book — every trade, proof "
+            "record and learned setting — and starts again with "
+            "$1,000 fake money, like the first day. The book you "
+            "have now is archived first, in the backups folder, "
+            "and the archive is checked before anything is "
+            "wiped. A fresh build also starts fresh on its own: "
+            "the first time a new version runs, the old book is "
+            "archived the same way and a fresh one begins.",
+            "guide")
+        inner.addWidget(self.reset_label)
+        row = QHBoxLayout()
+        self.reset_btn = QPushButton("Hard reset…")
+        self.reset_btn.clicked.connect(self._hard_reset)
+        row.addWidget(self.reset_btn)
+        row.addStretch()
+        inner.addLayout(row)
+        lay.addWidget(frame)
+
         row = QHBoxLayout()
         details = QPushButton("Repair information")
         details.clicked.connect(self._show_details)
@@ -3538,6 +3560,62 @@ class Window(QMainWindow):
             return False
         self.refresh_all()
         self._sync_recording()
+        return True
+
+    def _hard_reset(self):
+        """The Hard Reset control: one plain confirm, then the
+        farm archives the book, wipes it and starts fresh. The
+        watcher is stopped first and put back the way it was, so
+        nothing writes to the book while it is being replaced."""
+        if any(t is not None and t.isRunning() for t in (
+                self.trade_thread, self.job_thread,
+                getattr(self, "_backup_thread", None),
+                getattr(self, "_reset_thread", None))):
+            self._say("Hard reset", "Work is running now, so the "
+                                    "reset waited. Try again when "
+                                    "it finishes.")
+            return False
+        if QMessageBox.question(
+                self, "Start completely fresh?",
+                "Wipe the whole book and start again with $1,000 "
+                "fake money?\n\nEvery trade, proof record and "
+                "learned setting in the current book goes. The "
+                "book is archived first — a checked copy in the "
+                "backups folder — before anything is wiped.",
+                QMessageBox.Yes | QMessageBox.No,
+                QMessageBox.No) != QMessageBox.Yes:
+            return False
+        module = self._watcher()
+        was_running = False
+        if module is not None:
+            try:
+                was_running = bool(
+                    module.watcher_status(self.data).get("running"))
+            except Exception:
+                was_running = False
+        if was_running:
+            self._set_watcher(False)
+
+        def done(result):
+            self._reset_thread = None
+            if was_running:
+                self._set_watcher(True)
+            if not isinstance(result, dict) \
+                    or not result.get("ok"):
+                self._say("Hard reset",
+                          (result or {}).get("error")
+                          or "The reset did not finish, and "
+                             "nothing was wiped unless its "
+                             "archive checked out first.")
+                self.refresh_all()
+                return
+            self._say("Hard reset", result["text"])
+            self.refresh_all()
+
+        self._reset_thread = _WorkThread(
+            self, lambda: self.farm.hard_reset("button"))
+        self._reset_thread.done.connect(done)
+        self._reset_thread.start()
         return True
 
     # -- approvals and the one trade decision --------------------------------
@@ -4330,7 +4408,13 @@ def main():
     app = QApplication(sys.argv)
     app.setApplicationName(APP_TITLE)
     app.setStyleSheet(STYLE)
-    window = Window()
+    farm = Farm(data_dir())
+    # Joshua's rule (2026-12-24): a fresh build starts a fresh
+    # book. The watcher's start checks the same thing; whichever
+    # runs first does it, once, and the other's check matches
+    # the fresh book's stamp and leaves it alone.
+    farm.ensure_book_matches_version()
+    window = Window(farm)
     window.show()
     return app.exec()
 

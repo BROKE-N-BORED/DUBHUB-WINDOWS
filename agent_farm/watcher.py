@@ -1703,6 +1703,19 @@ def run_watcher(data_dir=None, once=False, *, interval=POLL_SECONDS, farm=None,
         _write_pid_file(data)
         if farm is None:
             farm = _make_farm(data)
+            # Joshua's rule (2026-12-24): a fresh build starts a
+            # fresh book. Checked once, here, on the watcher's
+            # own start (the service entry -- the only caller
+            # that does not hand in a farm of its own), before
+            # the records keeper or any cycle can touch the
+            # book. A book created by this same build is left
+            # exactly as it is, and the check never raises: a
+            # fresh start that cannot prove its archive stops
+            # the farm and records why, inside the check itself.
+            _ensure_book = getattr(
+                farm, "ensure_book_matches_version", None)
+            if callable(_ensure_book):
+                _ensure_book()
         if records and not once:
             # Beside the minute, never in it: see _records_loop.
             records_thread = threading.Thread(

@@ -1262,6 +1262,13 @@ def start_fake_money(farm, amount, start_watcher=True, now=None,
     # Joshua's 75%, recorded with origin "joshua" exactly as on
     # his Linux PC, unless a caller passed an explicit percent.
     choose_vault_pct(farm, vault_pct, origin="joshua")
+    # The book carries the version of the build that created it
+    # (v2.4.15): a later build's first run reads that stamp and
+    # starts a fresh book, per Joshua's rule that fresh builds
+    # start fresh. A same-version restart matches the stamp and
+    # never wipes.
+    from .core import VERSION as _app_version
+    farm.set_setting("book_version", _app_version)
     watcher = None
     if start_watcher:
         try:

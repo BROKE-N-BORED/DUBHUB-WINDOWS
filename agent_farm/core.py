@@ -44,7 +44,7 @@ from .swarm import Swarm
 from .trading import TradingHive
 
 APP_NAME = "DUBHUB"
-VERSION = "2.4.14"
+VERSION = "2.4.15"
 
 TEMPLATE_EXTS = {".als", ".alp", ".adg", ".adv", ".alc", ".wav", ".aif",
                  ".aiff", ".mp3", ".flac", ".mid", ".midi", ".fxp", ".zip",
@@ -2699,6 +2699,212 @@ class Farm:
                            "was" if pending == 1 else "were")
                         if pending else "")),
         }
+
+    # -- hard reset: start completely fresh ------------------------------
+    #
+    # Joshua's rule (2026-12-24): the program was missing a way to
+    # reset everything and start fresh, and every fresh build put
+    # on the machine starts with a fresh book. Two doors, one
+    # machinery:
+    #   * the Hard Reset control in Settings -- his hand, with one
+    #     plain-words confirm in the window before it runs;
+    #   * a version change -- when the program first runs under a
+    #     version different from the one that created the book on
+    #     disk, the book starts fresh on its own, no confirm.
+    # Either way the current database is archived first, with the
+    # SQLite backup API, into the backups folder beside the data
+    # folder, and the archive must open and reconcile to the book
+    # it was taken from before anything is wiped. The fresh book
+    # is the first-install one-click setup itself
+    # (money.start_fake_money at the first-install amount), never
+    # a parallel invention.
+
+    FRESH_START_AMOUNT = 1000
+
+    def backups_dir(self):
+        """Where reset archives live: beside the data folder (on
+        Joshua's PC, ~/.local/share/agent-farm-backups)."""
+        return self.data_dir.parent / "agent-farm-backups"
+
+    def book_version(self):
+        """The program version that created the book on disk, or
+        "" when the book predates version stamps (before 2.4.15)."""
+        return self.get_setting("book_version", "")
+
+    def _money_snapshot(self, db=None):
+        """The reconciliation tuple of a book: the numbers two
+        reads of the same book must agree on, exactly."""
+        from .money import unified_money
+        money = unified_money(db or self.db)
+        if money is None:
+            return None
+        return {key: money.get(key) for key in (
+            "started", "cash", "vault", "worth", "finished_count",
+            "finished_result", "open_count",
+            "reconciliation_mismatch")}
+
+    def archive_book_before_reset(self, label):
+        """Snapshot the live database into the backups folder and
+        prove the copy: it must open, pass its integrity check,
+        and read back the same money as the live book. Returns
+        (path, money). Raises before anything is wiped when the
+        archive cannot be proven."""
+        pre = self._money_snapshot()
+        folder = self.backups_dir()
+        folder.mkdir(parents=True, exist_ok=True)
+        stamp = _local_stamp()
+        dest = folder / ("dubhub-%s-%s-pre.db" % (label, stamp))
+        number = 2
+        while dest.exists():
+            dest = folder / ("dubhub-%s-%s-%d-pre.db"
+                             % (label, stamp, number))
+            number += 1
+        self._snapshot_database(dest, scrub_secrets=False)
+        check = sqlite3.connect(
+            "file:%s?mode=ro" % dest.as_posix(), uri=True)
+        try:
+            integrity = [str(r[0]) for r in
+                         check.execute("PRAGMA integrity_check")]
+            archived = self._money_snapshot(check)
+        finally:
+            check.close()
+        if integrity != ["ok"]:
+            raise ValueError(
+                "The pre-reset archive failed its integrity check "
+                "(%s), so nothing was wiped. The book is unchanged."
+                % "; ".join(integrity))
+        if archived != pre:
+            raise ValueError(
+                "The pre-reset archive does not reconcile with the "
+                "live book, so nothing was wiped. The book is "
+                "unchanged.")
+        return dest, pre
+
+    def _wipe_book_tables(self):
+        """Every row of every table goes; the schema stays, so
+        what remains is the database a first install creates,
+        ready for the seed and the one-click setup to refill.
+        Tables are enumerated from the database itself, so a
+        table added by any module is wiped too -- no hand-kept
+        list to drift out of date."""
+        with self.lock:
+            tables = [r[0] for r in self.db.execute(
+                "SELECT name FROM sqlite_master WHERE type='table' "
+                "AND name NOT LIKE 'sqlite_%'")]
+            for table in tables:
+                self.db.execute('DELETE FROM "%s"' % table)
+            if self.db.execute(
+                    "SELECT name FROM sqlite_master WHERE "
+                    "name='sqlite_sequence'").fetchone():
+                self.db.execute("DELETE FROM sqlite_sequence")
+            self.db.commit()
+
+    def hard_reset(self, reason, old_version=None):
+        """Archive the book, wipe it, and start the fresh one.
+
+        ``reason`` is "button" (Joshua pressed Hard Reset) or
+        "version-change" (a fresh build's first run). Raises
+        before anything is wiped when the archive cannot be
+        proven; the book is then exactly as it was. Callers own
+        cross-process quiet (the window stops the watcher first;
+        the version-change check runs before any cycle starts),
+        the way restore_from hands its locked half to
+        _restore_locked.
+        """
+        old_version = self.book_version() if old_version is None \
+            else old_version
+        if reason == "version-change":
+            label = "versionchange-%s-to-%s" % (
+                old_version or "unknown", VERSION)
+        else:
+            label = "hardreset"
+        archive, pre = self.archive_book_before_reset(label)
+        self._wipe_book_tables()
+        # Rebuild the farm on the emptied database: schema, seed
+        # rows and lane objects come back the way a first install
+        # builds them, on this same Farm object (the restore
+        # path's own pattern).
+        self.close()
+        self._open_database()
+        from .money import start_fake_money
+        started = start_fake_money(self, self.FRESH_START_AMOUNT,
+                                   start_watcher=False)
+        if not started.get("ok"):
+            raise RuntimeError(
+                "The book was archived to %s and wiped, but the "
+                "fresh setup did not start: %s"
+                % (archive, started.get("reason")))
+        record = {
+            "ts": time.time(), "when": now(), "reason": reason,
+            "from_version": old_version or "",
+            "to_version": VERSION, "archive": str(archive),
+            "before": pre,
+        }
+        self.set_setting("last_hard_reset", json.dumps(record))
+        try:
+            from .architecture import record_process_event
+            record_process_event(
+                self, "hard_reset", "reset",
+                "Book reset to a fresh start (%s). Previous book "
+                "archived at %s; before the wipe it read %s."
+                % (reason, archive,
+                   "no started book" if pre is None else
+                   "cash %s, set-aside %s, worth %s, %s finished"
+                   % (pre["cash"], pre["vault"], pre["worth"],
+                      pre["finished_count"])),
+                payload=record)
+        except Exception:
+            pass
+        return {"ok": True, "reason": reason,
+                "archive": str(archive), "before": pre,
+                "after": self._money_snapshot(),
+                "text": "Started fresh with $%s fake money. The "
+                        "book from before is archived at %s."
+                        % (format(self.FRESH_START_AMOUNT, ","),
+                           archive)}
+
+    def ensure_book_matches_version(self):
+        """The version-change door, called by the program's entry
+        points (the watcher's run and the window's start) before
+        any work happens.
+
+        A book stamped with this build's version is left exactly
+        as it is -- same-version restarts never wipe. A book with
+        no started money is a first install: stamp it, nothing to
+        wipe. A started book stamped by any other version (a
+        downgrade counts too), or by a build old enough to
+        predate stamps, starts fresh, once: hard_reset archives
+        it first, and the fresh book it creates carries this
+        build's stamp, so the next start matches and does not
+        fire again. If the archive cannot be proven, nothing is
+        wiped: the farm is stopped instead of trading on the
+        wrong book, and the refusal is recorded.
+        """
+        try:
+            with self._recording_lock():
+                stamp = self.book_version()
+                if stamp == VERSION:
+                    return {"reset": False, "reason": "current"}
+                if self._money_snapshot() is None:
+                    self.set_setting("book_version", VERSION)
+                    return {"reset": False, "reason": "stamped"}
+                result = self.hard_reset(
+                    "version-change", old_version=stamp)
+                return {"reset": True, "result": result}
+        except Exception as error:
+            try:
+                self.set_setting("farm_stopped", "1")
+                self.cancel_flag.set()
+                from .architecture import record_process_event
+                record_process_event(
+                    self, "hard_reset", "refused",
+                    "The fresh start for version %s did not "
+                    "happen: %s. The farm is stopped; the book "
+                    "on disk is unchanged." % (VERSION, error))
+            except Exception:
+                pass
+            return {"reset": False, "reason": "failed",
+                    "error": str(error)}
 
     def run_in_background(self, fn, on_done=None, *args, **kwargs):
         """Backup, restore and retries never freeze the window."""
