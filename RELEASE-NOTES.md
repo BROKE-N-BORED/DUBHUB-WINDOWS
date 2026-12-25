@@ -1,4 +1,4 @@
-DUBHUB for Windows v2.4.15
+DUBHUB for Windows v2.4.16
 
 One coordinator with a hive under it, on your own Windows computer. It checks Kalshi, coins, Polymarket and price gaps by itself, tests trades with fake money, records and grades everything, and does real file work you give it.
 
@@ -6,13 +6,17 @@ Paper by default. Real-money mode is built in and stays off until it is delibera
 
 ## Install
 
-Download DUBHUB-Setup-v2.4.15.exe and double-click it. No terminal. It installs the program, its icon, and the background watcher setup (the watcher starts turned off — the Settings switch turns it on). Then open DUBHUB from the Start menu or the desktop shortcut. Your existing paper accounts and records carry over.
+Download DUBHUB-Setup-v2.4.16.exe and double-click it. No terminal. It installs the program, its icon, and the background watcher setup (the watcher starts turned off — the Settings switch turns it on). Then open DUBHUB from the Start menu or the desktop shortcut. Your existing paper accounts and records carry over.
 
-Installer SHA-256: 6d53ca53774da4bc0046c0e676596b1dd434d0a7f4ecd69cd4209a5a23b14865
+Installer SHA-256: 6e9585db413d984e9d315cf4a5372223109eedf84a581a6a7fbfeae419c6f315
 
 ## What's in this version
 
-New in v2.4.15 (the exact same program as the Linux edition) — the hard reset, and fresh builds start fresh (Joshua's order, 2026-12-24):
+New in v2.4.16 (the exact same program as the Linux edition) — judging can no longer take the whole cycle down with it:
+- In the Kalshi lane's poll, the picks step was the one step of the cycle with no isolation: every other step already catches its own failure and lets the cycle continue, but a judging exception escaped the poll entirely, and the recording cycle's own catch replaced the whole result with an empty one. The failure that made it matter is the chain's own design working as written: judging has a deadline, and a timeout in the first slice raises by design — the batch is put back, nothing judged, no money moved. On a slow disk the poll's front half routinely passes that deadline before judging even starts, so the raise was guaranteed, and each such cycle discarded everything the cycle had already done — the saved snapshot and book, the priority lane's work, the broad lanes (this was their multi-hour stall on 2026-12-24), and the shadow path, which never received that cycle's result at all.
+- The fix is the isolation every sibling step already had, and nothing else: the picks block now catches its failure, records "Pick judging: <type>: <message>" on the cycle's errors, and lets the cycle continue with the result it had already built. Judging's semantics are untouched — no deadline, budget or number changed, no trading, sizing, governor or learning logic touched; a timed-out batch is still put back by the chain exactly as before, and the next check judges current prices.
+
+New in v2.4.15 — the hard reset, and fresh builds start fresh (Joshua's order, 2026-12-24):
 - What was missing: the program had no way to reset everything and start over, and a new build installed over an old one carried the old book across — trades, proof records, learned parameters and all — so "starting over" was never actually available. Two doors, one machinery. (1) A Hard Reset control in Settings, beside the Emergency Stop card: one plain-words confirm ("Wipe the whole book and start again with $1,000 fake money?"), the window stops the background watcher first and puts it back the way it was afterwards. (2) A version stamp: a book now carries the version of the build that created it, and when the program first runs under a different version — the watcher's start and the window's start both check, before any cycle or screen touches the book — the book starts fresh on its own, no confirm. A downgrade is a change too and is treated the same. The check fires once per change; a same-version restart never wipes; a book with no started money is only stamped.
 - Either way, the wipe is never first: the current database is archived with the SQLite backup API into the backups folder, and the archive must open, pass its integrity check and read back the same money as the live book before a single row is deleted; if the archive cannot be proven, nothing is wiped, and on the version-change path the program stops itself and records the refusal instead of trading on the wrong book. The wipe deletes every row of every table, then rebuilds the farm and runs the first-install one-click setup itself — $1,000 fake money — so a fresh book is exactly the book the first day produced: one $1,000 allowance, 0 finished, $0 set-aside, no proof records, no learned parameters, the set-aside at 75%. Every reset is on the record three ways: a process event, a last-reset note in the new book, and the archived database itself. One consequence stated plainly: restoring a backup made by an older build brings back a book stamped by that build, so the next program start after a restore starts fresh from it the same way, with the restored book archived first.
 

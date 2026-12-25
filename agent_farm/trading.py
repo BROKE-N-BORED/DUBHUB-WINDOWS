@@ -4579,18 +4579,32 @@ class TradingHive:
              "orderbook": bool(result.orderbook),
              "settled_seen": result.settled_seen},
             now=now, ok=bool(result.snapshot))
-        if self.picks.enabled():
-            # Dynamic hierarchy, same snapshot and book: no extra
-            # Kalshi request, and the old single rule does not also trade.
-            self.picks.on_poll(result, now)
-        elif result.snapshot and result.market and \
-                result.market["ticker"] in self._busy_kalshi():
-            # New dynamic picks off never abandons one already in:
-            # a pending main pick still meets this book, an open
-            # one still gets its plan, and nothing new is judged.
-            self.picks.process_kalshi(
-                result.snapshot, result.market, result.orderbook, now,
-                timeframe="15m", new_candidate=False)
+        try:
+            if self.picks.enabled():
+                # Dynamic hierarchy, same snapshot and book: no extra
+                # Kalshi request, and the old single rule does not
+                # also trade.
+                self.picks.on_poll(result, now)
+            elif result.snapshot and result.market and \
+                    result.market["ticker"] in self._busy_kalshi():
+                # New dynamic picks off never abandons one already
+                # in: a pending main pick still meets this book, an
+                # open one still gets its plan, and nothing new is
+                # judged.
+                self.picks.process_kalshi(
+                    result.snapshot, result.market, result.orderbook,
+                    now, timeframe="15m", new_candidate=False)
+        except Exception as e:
+            # Judging is one step of this cycle, not the cycle: a
+            # judging failure (its time budget above all) is recorded
+            # here and the cycle keeps the prices it already saved --
+            # priority, the broad lanes and the shadow path still run
+            # on this result. Judging itself is unchanged: a batch
+            # that ran out of time was already put back by the chain,
+            # no money moved, and the next check judges current
+            # prices instead.
+            result.errors.append("Pick judging: %s: %s"
+                                 % (type(e).__name__, e))
         # The legacy edge engine is retired from the live path:
         # trading_auto starts nothing, whatever it says. Its saved
         # record stays read-only; new automatic entries come from
