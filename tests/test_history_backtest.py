@@ -320,7 +320,7 @@ class TestGuidedWindow(Case):
         # offers starting points instead of pushing one setup.
         self.assertFalse(w.guide_next_btn.isVisible())
         self.assertTrue(w.first_run.isVisible())
-        self.assertIn("Start with $1,000 fake money",
+        self.assertIn("Start with $20 fake money",
                       [b.text() for b in w.first_run.findChildren(QPushButton)])
         # Screens refresh when opened, as Joshua sees them.
         w._show_trading("setup"); app.processEvents()

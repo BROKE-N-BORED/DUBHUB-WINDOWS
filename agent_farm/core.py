@@ -44,7 +44,7 @@ from .swarm import Swarm
 from .trading import TradingHive
 
 APP_NAME = "DUBHUB"
-VERSION = "2.4.16"
+VERSION = "2.4.17"
 
 TEMPLATE_EXTS = {".als", ".alp", ".adg", ".adv", ".alc", ".wav", ".aif",
                  ".aiff", ".mp3", ".flac", ".mid", ".midi", ".fxp", ".zip",
@@ -2718,8 +2718,15 @@ class Farm:
     # is the first-install one-click setup itself
     # (money.start_fake_money at the first-install amount), never
     # a parallel invention.
+    #
+    # The amount itself is Joshua's word: $1,000 from the first
+    # install until 2026-12-24, when he ordered "reset it 20 not
+    # 1000" -- a fresh book now starts with $20. This constant is
+    # the one place the amount lives: the reset paths below, the
+    # first-run screen's lead offer and the Settings copy all
+    # read it, so the births of a book can never disagree.
 
-    FRESH_START_AMOUNT = 1000
+    FRESH_START_AMOUNT = 20
 
     def backups_dir(self):
         """Where reset archives live: beside the data folder (on

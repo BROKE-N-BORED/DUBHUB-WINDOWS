@@ -11,7 +11,8 @@ The contract under test:
   the backups folder beside the data folder), proves the archive
   opens and reconciles to the book it was taken from, and only
   then wipes. A fresh book is the first-install one-click setup
-  itself: one $1,000 allowance, 0 finished, $0 set-aside,
+  itself: one $20 allowance (Joshua's order, 2026-12-24: the
+  fresh start is $20, not $1,000), 0 finished, $0 set-aside,
   mismatch 0, no proof records, no learned parameters.
 - A book carries the stamp of the version that created it
   (money.start_fake_money writes it). The version-change check
@@ -112,8 +113,8 @@ class HardResetTests(unittest.TestCase):
         # app's own money truth.
         post = money_of(self.farm.db)
         self.assertEqual(post, {
-            "started": 1000.0, "cash": 1000.0, "vault": 0.0,
-            "worth": 1000.0, "finished_count": 0,
+            "started": 20.0, "cash": 20.0, "vault": 0.0,
+            "worth": 20.0, "finished_count": 0,
             "finished_result": 0.0, "open_count": 0,
             "reconciliation_mismatch": 0.0})
         # No proof records, no learned parameters survive.
@@ -177,7 +178,7 @@ class VersionChangeTests(unittest.TestCase):
         out = self.farm.ensure_book_matches_version()
         self.assertTrue(out["reset"], out)
         post = money_of(self.farm.db)
-        self.assertEqual(post["started"], 1000.0)
+        self.assertEqual(post["started"], 20.0)
         self.assertEqual(post["finished_count"], 0)
         self.assertEqual(self.farm.book_version(), VERSION)
         found = archives(self.farm)

@@ -1623,7 +1623,7 @@ class Window(QMainWindow):
         row.setSpacing(10)
         row.addStretch()
         self.first_run_buttons = {}
-        for amount in (100, 500, 1000):
+        for amount in (Farm.FRESH_START_AMOUNT, 100, 500):
             button = QPushButton("Start with $%s" % format(amount, ","))
             button.setObjectName("send")
             button.clicked.connect(
@@ -3068,12 +3068,13 @@ class Window(QMainWindow):
         self.reset_label = _text(
             "Hard reset wipes the whole book — every trade, proof "
             "record and learned setting — and starts again with "
-            "$1,000 fake money, like the first day. The book you "
+            "$%s fake money, like the first day. The book you "
             "have now is archived first, in the backups folder, "
             "and the archive is checked before anything is "
             "wiped. A fresh build also starts fresh on its own: "
             "the first time a new version runs, the old book is "
-            "archived the same way and a fresh one begins.",
+            "archived the same way and a fresh one begins."
+            % format(Farm.FRESH_START_AMOUNT, ","),
             "guide")
         inner.addWidget(self.reset_label)
         row = QHBoxLayout()
@@ -3577,11 +3578,12 @@ class Window(QMainWindow):
             return False
         if QMessageBox.question(
                 self, "Start completely fresh?",
-                "Wipe the whole book and start again with $1,000 "
+                "Wipe the whole book and start again with $%s "
                 "fake money?\n\nEvery trade, proof record and "
                 "learned setting in the current book goes. The "
                 "book is archived first — a checked copy in the "
-                "backups folder — before anything is wiped.",
+                "backups folder — before anything is wiped."
+                % format(Farm.FRESH_START_AMOUNT, ","),
                 QMessageBox.Yes | QMessageBox.No,
                 QMessageBox.No) != QMessageBox.Yes:
             return False

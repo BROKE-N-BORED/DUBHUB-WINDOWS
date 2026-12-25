@@ -73,30 +73,36 @@ class FreshWindow(FreshPlain):
         self.assertFalse(w._start_fake_money())
         self.assertTrue(w.first_run_error.isVisible())
         self.assertIsNone(self.farm.trading.picks.summary()["allowance"])
-        w.first_run_buttons[1000].click(); app.processEvents()
+        w.first_run_buttons[20].click(); app.processEvents()
         p = self.farm.trading.picks
         self.assertTrue(p.enabled())
         self.assertEqual(self.farm.get_setting("trading_recording"), "1")
         limits = p.effective_limits()
+        # The lead first-run offer is the fresh-start amount
+        # ($20 since v2.4.17), and the old global bounds are
+        # gone by design: no per-trade / exposure / correlation
+        # numbers at all, so no hidden choke of any size.
         self.assertEqual((limits["allowance"], limits["per_trade"],
                           limits["exposure"], limits["correlation"]),
-                         (1000, 250, 800, 500))  # no hidden $30 choke
+                         (20, None, None, None))
         self.assertFalse(w.first_run.isVisible())
-        self.assertEqual(w.plain_cards["cash"].text(), "$1000.00")
+        self.assertEqual(w.plain_cards["cash"].text(), "$20.00")
         self.assertEqual(w.plain_cards["bought"].text(), "$0.00")
         self.assertTrue(polls)
         spot = self.farm.spot
         self.assertEqual(spot.missing(), [])
         self.assertEqual(spot.missing(arb=True), [])
+        # The old separate spot/arb cash keys stay blank under
+        # the unified money model; the allowance is the only cash.
         self.assertEqual((spot.settings()["paper_money"],
                           spot.settings()["arb_money"],
                           spot.settings()["loss_policy"]),
-                         (1000, 500, "CUT_LOSSES"))
+                         (None, None, "CUT_LOSSES"))
         self.assertEqual(self.farm.get_setting("spot_continuous"), "1")
         self.assertIn("watcher: ON", w.start_watcher_label.text())
         # Never overwrites money already set up.
         self.assertFalse(w._start_fake_money(100))
-        self.assertEqual(p.summary()["allowance"], 1000)
+        self.assertEqual(p.summary()["allowance"], 20)
         # Automatic boxes show the real limits and cannot go stale.
         w._show_trading("picks"); app.processEvents()
         self.assertFalse(w.dyn_fields["per_trade"].isEnabled())

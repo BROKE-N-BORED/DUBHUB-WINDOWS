@@ -1,4 +1,4 @@
-DUBHUB for Windows v2.4.16
+DUBHUB for Windows v2.4.17
 
 One coordinator with a hive under it, on your own Windows computer. It checks Kalshi, coins, Polymarket and price gaps by itself, tests trades with fake money, records and grades everything, and does real file work you give it.
 
@@ -6,13 +6,17 @@ Paper by default. Real-money mode is built in and stays off until it is delibera
 
 ## Install
 
-Download DUBHUB-Setup-v2.4.16.exe and double-click it. No terminal. It installs the program, its icon, and the background watcher setup (the watcher starts turned off — the Settings switch turns it on). Then open DUBHUB from the Start menu or the desktop shortcut. Your existing paper accounts and records carry over.
+Download DUBHUB-Setup-v2.4.17.exe and double-click it. No terminal. It installs the program, its icon, and the background watcher setup (the watcher starts turned off — the Settings switch turns it on). Then open DUBHUB from the Start menu or the desktop shortcut. Because this is a new version, your current book is archived whole on first run and a fresh $20 paper book begins (see v2.4.17 below).
 
-Installer SHA-256: 6e9585db413d984e9d315cf4a5372223109eedf84a581a6a7fbfeae419c6f315
+Installer SHA-256: 5ccadec0e50d9bc21ebf983a256b2a377c080cf2e5849f6a11a7bf13ade7f2a3
 
 ## What's in this version
 
-New in v2.4.16 (the exact same program as the Linux edition) — judging can no longer take the whole cycle down with it:
+New in v2.4.17 (the exact same program as the Linux edition) — a fresh start is now $20, not $1,000:
+- The fresh start amount is the bankroll a new book is born with, and it now lives in exactly one place in the program. Every birth of a book begins from that one $20 amount: a first install, the Settings "Start fresh" hard reset, and the automatic fresh start when the version changes. The first-run screen's lead offer and the Settings Start-fresh card name the same $20, because they read the same single amount instead of carrying their own copies — so the births cannot disagree.
+- Nothing else about how the program trades changed: the archive-before-wipe proof, the version stamp, the set-aside at 75%, and every sizing, governor and learning rule are exactly as v2.4.16 left them. Trade sizes still come from each family's own record against its platform's own cash, so on a $20 book the sizes are simply smaller — no new limit was added anywhere.
+
+New in v2.4.16 — judging can no longer take the whole cycle down with it:
 - In the Kalshi lane's poll, the picks step was the one step of the cycle with no isolation: every other step already catches its own failure and lets the cycle continue, but a judging exception escaped the poll entirely, and the recording cycle's own catch replaced the whole result with an empty one. The failure that made it matter is the chain's own design working as written: judging has a deadline, and a timeout in the first slice raises by design — the batch is put back, nothing judged, no money moved. On a slow disk the poll's front half routinely passes that deadline before judging even starts, so the raise was guaranteed, and each such cycle discarded everything the cycle had already done — the saved snapshot and book, the priority lane's work, the broad lanes (this was their multi-hour stall on 2026-12-24), and the shadow path, which never received that cycle's result at all.
 - The fix is the isolation every sibling step already had, and nothing else: the picks block now catches its failure, records "Pick judging: <type>: <message>" on the cycle's errors, and lets the cycle continue with the result it had already built. Judging's semantics are untouched — no deadline, budget or number changed, no trading, sizing, governor or learning logic touched; a timed-out batch is still put back by the chain exactly as before, and the next check judges current prices.
 
