@@ -1124,6 +1124,7 @@ def watcher_cycle(farm, now=None, notifier=None):
     """One minute of the watcher: at most one recording poll, always
     one heartbeat. Never raises for a poll problem."""
     now = time.time() if now is None else now
+    _cycle_t0 = time.monotonic()
     old = farm.one("SELECT * FROM lane_heartbeat WHERE lane='watcher'")
     counts = {}
     if old:
@@ -1155,10 +1156,27 @@ def watcher_cycle(farm, now=None, notifier=None):
     # row with its exact start time, so the next stall is
     # self-evident in the record instead of inferred from a gap.
     cycle_log_id = None
+    steps = {}
     try:
         farm.ex("CREATE TABLE IF NOT EXISTS watcher_cycle_log("
                 "id INTEGER PRIMARY KEY, started REAL, finished REAL, "
-                "status TEXT DEFAULT '')")
+                "status TEXT DEFAULT '', "
+                "coordinator_seconds REAL, poll_seconds REAL, "
+                "alerts_seconds REAL, real_seconds REAL, "
+                "bookkeeping_seconds REAL, total_seconds REAL)")
+        # Step columns (v2.4.19, audit P3): a cycle that takes
+        # minutes must name its slow step in its own record. An
+        # older log gains the columns in place and keeps every
+        # row -- added, never rebuilt, like every migration here.
+        have_cols = [r[1] for r in farm.db.execute(
+            "PRAGMA table_info(watcher_cycle_log)")]
+        for col in ("coordinator_seconds", "poll_seconds",
+                    "alerts_seconds", "real_seconds",
+                    "bookkeeping_seconds", "total_seconds"):
+            if col not in have_cols:
+                farm.db.execute(
+                    "ALTER TABLE watcher_cycle_log ADD COLUMN "
+                    "%s REAL" % col)
         cycle_log_id = farm.ex(
             "INSERT INTO watcher_cycle_log(started) VALUES(?)", (now,))
         counts["cycle_started_ts"] = now
@@ -1186,12 +1204,14 @@ def watcher_cycle(farm, now=None, notifier=None):
     else:
         polled = True
         counts["polls"] = int(counts.get("polls") or 0) + 1
+        _poll_t0 = None
         try:
             # Level 1 first (architecture.py): the coordinator
             # compiles every platform and trade and distributes
             # the snapshot to the analyzer teams and pickers,
             # THEN the lanes pick from it. Throttled to one
             # compile a minute across app and watcher.
+            _coord_t0 = time.monotonic()
             try:
                 if __package__:
                     from .architecture import coordinator_cycle
@@ -1219,6 +1239,10 @@ def watcher_cycle(farm, now=None, notifier=None):
                         now=now, ok=False)
                 except Exception:
                     pass
+            steps["coordinator_seconds"] = round(
+                time.monotonic() - _coord_t0, 2)
+            counts["coordinator_seconds"] = steps[
+                "coordinator_seconds"]
             _refresh_pause(farm)
             _poll_t0 = time.monotonic()
             r = farm.trading.recording_poll(now=now)
@@ -1254,6 +1278,10 @@ def watcher_cycle(farm, now=None, notifier=None):
                           "Next check in a minute."
                           + (" Lane problem: " + "; ".join(errors)
                              if errors else ""))
+        steps["poll_seconds"] = round(
+            time.monotonic() - _poll_t0, 2) if _poll_t0 is not None \
+            else 0.0
+        counts["poll_seconds"] = steps["poll_seconds"]
     if counts.get("coordinator_error"):
         # The coordinator failure stays visible in the watcher's
         # own heartbeat text too, not only in counts (v2.4.7).
@@ -1273,11 +1301,14 @@ def watcher_cycle(farm, now=None, notifier=None):
     # and other real engine events stay loud in the heartbeat until
     # they resolve. The sync swallows its own problems; this guard
     # is for the import.
+    _alerts_t0 = time.monotonic()
     try:
         alerts = _sync_alerts(farm, now, notifier)
     except Exception as e:
         alerts = {"new": [], "count": 0, "urgent": False, "banner": "",
                   "error": "%s: %s" % (type(e).__name__, e)}
+    steps["alerts_seconds"] = round(time.monotonic() - _alerts_t0, 2)
+    counts["alerts_seconds"] = steps["alerts_seconds"]
     counts["engine_alerts_waiting"] = alerts.get("count", 0)
     counts["engine_alerts_new"] = len(alerts.get("new") or [])
     if alerts.get("urgent"):
@@ -1286,6 +1317,7 @@ def watcher_cycle(farm, now=None, notifier=None):
     # orders and run planned exits. realexec refuses instantly
     # anywhere but Windows with a real lane on, so on Linux and in
     # paper mode this costs one import check and does nothing.
+    _real_t0 = time.monotonic()
     try:
         real_summary = _real_cycle(farm)
         if real_summary:
@@ -1293,12 +1325,35 @@ def watcher_cycle(farm, now=None, notifier=None):
             counts["real_exits"] = real_summary.get("exits_sent", 0)
     except Exception:
         pass
+    steps["real_seconds"] = round(time.monotonic() - _real_t0, 2)
+    counts["real_seconds"] = steps["real_seconds"]
+    # The bookkeeping tail: everything from here to the log
+    # finish (the heartbeat write rides after it, inside the
+    # total). A slow tail now names itself too.
+    _book_t0 = time.monotonic()
     if cycle_log_id is not None:
         try:
+            finished_ts = time.time()
+            steps["bookkeeping_seconds"] = round(
+                time.monotonic() - _book_t0, 2)
+            counts["bookkeeping_seconds"] = steps[
+                "bookkeeping_seconds"]
+            steps["total_seconds"] = round(
+                time.monotonic() - _cycle_t0, 2)
+            counts["total_seconds"] = steps["total_seconds"]
             farm.ex("UPDATE watcher_cycle_log SET finished=?, "
-                    "status=? WHERE id=?",
-                    (time.time(), status, cycle_log_id))
-            counts["cycle_finished_ts"] = time.time()
+                    "status=?, coordinator_seconds=?, "
+                    "poll_seconds=?, alerts_seconds=?, "
+                    "real_seconds=?, bookkeeping_seconds=?, "
+                    "total_seconds=? WHERE id=?",
+                    (finished_ts, status,
+                     steps.get("coordinator_seconds"),
+                     steps.get("poll_seconds"),
+                     steps.get("alerts_seconds"),
+                     steps.get("real_seconds"),
+                     steps.get("bookkeeping_seconds"),
+                     steps.get("total_seconds"), cycle_log_id))
+            counts["cycle_finished_ts"] = finished_ts
         except Exception:
             pass
     farm.trading.heartbeat("watcher", status, detail, counts,

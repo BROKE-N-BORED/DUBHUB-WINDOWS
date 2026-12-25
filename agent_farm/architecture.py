@@ -237,23 +237,29 @@ class CoordinatorCompiler:
         farm = self.farm
         payload = compilation["payload"]
         made = 0
-        for p in PLATFORMS:
-            slice_ = {"platform": p,
-                      "lane": payload["platforms"].get(p),
-                      "money": payload["money"],
-                      "open_picks": payload["open_picks"],
-                      "compiled_ts": payload["ts"]}
-            for role in ("analyzer_team", "picker"):
-                farm.ex("INSERT INTO coord_distributions"
-                        "(compilation_id, ts, target_role, platform,"
-                        " payload) VALUES(?,?,?,?,?)",
-                        (compilation["id"], now, role, p,
-                         json.dumps(slice_, default=str)))
-                made += 1
-        farm.ex("INSERT INTO coord_distributions(compilation_id, ts,"
-                " target_role, platform, payload) VALUES(?,?,?,?,?)",
-                (compilation["id"], now, "history_records", "all",
-                 json.dumps(payload, default=str)))
+        # One unit of work (v2.4.19): the seven distribution
+        # rows land at one commit inside an explicit transaction
+        # scope, instead of seven commits statement by statement
+        # -- and a failure mid-distribution leaves no partial
+        # distribution behind for the retry to trip over.
+        with farm.transaction():
+            for p in PLATFORMS:
+                slice_ = {"platform": p,
+                          "lane": payload["platforms"].get(p),
+                          "money": payload["money"],
+                          "open_picks": payload["open_picks"],
+                          "compiled_ts": payload["ts"]}
+                for role in ("analyzer_team", "picker"):
+                    farm.ex("INSERT INTO coord_distributions"
+                            "(compilation_id, ts, target_role, platform,"
+                            " payload) VALUES(?,?,?,?,?)",
+                            (compilation["id"], now, role, p,
+                             json.dumps(slice_, default=str)))
+                    made += 1
+            farm.ex("INSERT INTO coord_distributions(compilation_id, ts,"
+                    " target_role, platform, payload) VALUES(?,?,?,?,?)",
+                    (compilation["id"], now, "history_records", "all",
+                     json.dumps(payload, default=str)))
         return made + 1
 
     def latest_distribution(self, platform, role, now=None):

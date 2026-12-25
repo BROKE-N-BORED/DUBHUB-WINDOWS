@@ -44,7 +44,7 @@ from .swarm import Swarm
 from .trading import TradingHive
 
 APP_NAME = "DUBHUB"
-VERSION = "2.4.18"
+VERSION = "2.4.19"
 
 TEMPLATE_EXTS = {".als", ".alp", ".adg", ".adv", ".alc", ".wav", ".aif",
                  ".aiff", ".mp3", ".flac", ".mid", ".midi", ".fxp", ".zip",
@@ -864,6 +864,17 @@ class Farm:
             db.execute("PRAGMA busy_timeout=15000")
             db.execute("PRAGMA journal_mode=WAL")
             db.execute("PRAGMA busy_timeout=15000")
+            # The record is gigabytes; the default ~2 MiB page
+            # cache re-reads pages from disk on every scan, and
+            # on XP that disk is a spindle -- the seconds inside
+            # each cycle were going there (v2.4.19, audit P2).
+            # 64 MiB of cache is a size this machine class holds
+            # easily. wal_autocheckpoint is SQLite's own default,
+            # written out so it is a decision on the record, not
+            # an accident. synchronous is NOT touched: it is a
+            # durability setting, not a speed knob.
+            db.execute("PRAGMA cache_size=-65536")
+            db.execute("PRAGMA wal_autocheckpoint=1000")
             db.executescript(SCHEMA)
             # Columns older farms lack. Added, never rebuilt, so a
             # restored or long-lived database keeps every row.

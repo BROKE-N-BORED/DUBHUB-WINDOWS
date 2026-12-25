@@ -1,4 +1,4 @@
-DUBHUB for Windows v2.4.18
+DUBHUB for Windows v2.4.19
 
 One coordinator with a hive under it, on your own Windows computer. It checks Kalshi, coins, Polymarket and price gaps by itself, tests trades with fake money, records and grades everything, and does real file work you give it.
 
@@ -6,13 +6,19 @@ Paper by default. Real-money mode is built in and stays off until it is delibera
 
 ## Install
 
-Download DUBHUB-Setup-v2.4.18.exe and double-click it. No terminal. It installs the program, its icon, and the background watcher setup (the watcher starts turned off — the Settings switch turns it on). Then open DUBHUB from the Start menu or the desktop shortcut. Because this is a new version, your current book is archived whole on first run and a fresh $20 paper book begins (see v2.4.17 below).
+Download DUBHUB-Setup-v2.4.19.exe and double-click it. No terminal. It installs the program, its icon, and the background watcher setup (the watcher starts turned off — the Settings switch turns it on). Then open DUBHUB from the Start menu or the desktop shortcut. Because this is a new version, your current book is archived whole on first run and a fresh $20 paper book begins (see v2.4.17 below).
 
-Installer SHA-256: 9b0031f4902fd2875c92fc977698292a2c89024261d7838973c1654423d6fb55
+Installer SHA-256: 815a23c34f687a7e8febc9919e38d3eb75f81acaf3796ea5a31bca75ba94b990
 
 ## What's in this version
 
-New in v2.4.18 (the exact same program as the Linux edition) — a proven family can now be stood down by its own live record, and two money hazards are closed:
+New in v2.4.19 (the exact same program as the Linux edition) — housekeeping and visibility; no trading change:
+- The records keeper now owns two more kinds of growth it previously left alone. The watcher cycle log is aged at 7 days: finished cycle rows past that window are archived compressed and their per-day counts kept in the rollups, so the totals a person reads stay true; a cycle row with no finish time never moves, because an unfinished row is the stall watchdog's evidence. Kalshi orderbook snapshots join the existing 14-day snapshot archive family on the same terms. Nothing the learning system still grades or sizes from is touched — settled picks, Kalshi snapshots, worker decisions and the trade record itself are all explicitly left alone.
+- The database connection uses a bigger, explicit page cache (64 MiB instead of the ~2 MiB default — the record is gigabytes, and the small cache re-read every scan from disk), with the write-ahead checkpoint size written down as a decision instead of left as an accident. On a copy of a 2.4 GB book, the cycle's representative reads ran several times faster cold; durability settings were deliberately not traded for speed.
+- The coordinator now hands out its work in one transaction: the seven distribution rows of a compile land together or not at all, instead of one commit each with a partial distribution possible in between.
+- Every watcher cycle's log row now records how long each step took — coordinator, poll, alerts, real-money pass, bookkeeping, and the total — in plainly named fields, and the same numbers ride in the cycle's counts, so when a cycle is slow the record itself names the slow step. On the first live cycle under this build the poll step stood out at 65 seconds against a fraction of a second for everything else, which is exactly what this was built to show.
+
+New in v2.4.18 — a proven family can now be stood down by its own live record, and two money hazards are closed:
 - Since v2.4.12 a family with a positive proof record could trade at proof size while it rebuilt a live record. What was missing: if that family's own settled live record then turned decisively negative — at least as many settled trades as the proof measured, measured at least as precisely, and losing — the proof went on governing anyway, because nothing ever compared the two records. Now the live record can overrule the proof on exactly those terms, using only the sizing estimator's own statistics — no new counts, bars or thresholds — and the family stands down at $0, with the record saying in plain words that the live record overruled the proof and why. A few noisy losses cannot do it: a thin record's estimate is too imprecise to outweigh a proof. A newer proof is compared the same way, and a live record that turns positive governs as before — nothing latches.
 - Two money-state hazards are fixed, both about the program's own bookkeeping rather than any strategy. (1) The farm's write helper committed batches it did not own: code that had opened one unit of work — a whole pick-judging slice, meant to land together or not at all — could have its batch committed early by the first write inside it, so a later rollback rolled back nothing. The helper now commits only a transaction it owns, there is a explicit unit-of-work scope for callers, and the records keeper's own write helpers follow the same rule. (2) A picker's take was traded first and recorded as executed afterwards, so in the gap the same take still looked unexecuted — a second pass could trade it again, and a crash in the gap left a trade whose take would execute again next pass. Takes are now claimed before trading (the claim itself is the duplicate guard), the lane's outcome is written onto the claim, and a claim left unfinished is closed as interrupted and never re-executed. No strategy, sizing rule or trading decision changed.
 

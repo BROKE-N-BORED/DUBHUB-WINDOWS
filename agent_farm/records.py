@@ -898,6 +898,14 @@ STORAGE_PARAMS = {
         "latest compilation and the latest distribution per "
         "platform and role. Seven days stay live for a person "
         "reading the record; counts live on in the rollups."),
+    "cycle_log_live_days": (
+        "7", "The watcher cycle log has no program reader at all "
+        "-- a person or the monitor reads recent cycles when a "
+        "stall is being diagnosed. Seven days stay live, the same "
+        "window the decision records keep for a person reading "
+        "them; per-day counts live on in records_rollup_counts "
+        "forever. A row with no finish time never moves at any "
+        "age: it is the stall watchdog's evidence."),
     "candidate_reduce_days": (
         "2", "The edge analyst reduces candidate history to the "
         "latest judgement per market per day before reading it. "
@@ -937,8 +945,18 @@ STORAGE_PARAMS = {
 # are never in a slice: downloaded history stays (see archive()).
 SNAPSHOT_ARCHIVE_TABLES = tuple(dict.fromkeys(
     t for t in ARCHIVE_TABLES + ("polymarket_snapshots",
-                                 "spot_orderbooks")
+                                 "spot_orderbooks",
+                                 "kalshi_orderbooks")
     if t != "kalshi_snapshots"))
+# Tables whose saved-time column is not named "ts": the snapshot
+# slice keys on each table's own time column. kalshi_orderbooks
+# sat in no archive family at all before v2.4.19; its readers use
+# the latest row per ticker or the last hour (the maker lane's
+# joins, the pairs reader) -- the read pattern the
+# snapshot_live_days basis already documents for books -- so it
+# joins the family on receipt_ts, with its counts and archived
+# times carried by the same rollups as every other member.
+SNAPSHOT_TS_COLUMNS = {"kalshi_orderbooks": "receipt_ts"}
 # kalshi_snapshots is NOT in the automatic rotation, on the
 # readers' own evidence: learning's market baseline reads every
 # live Kalshi snapshot there is (best per settled window, no
@@ -3113,16 +3131,19 @@ class RecordsKeeper:
         start = int(self.farm.get_setting(
             "records_slice_snapshot_idx", "0") or 0)
         tables = [t for t in SNAPSHOT_ARCHIVE_TABLES if t in have
-                  and "ts" in self._columns(t)]
+                  and SNAPSHOT_TS_COLUMNS.get(t, "ts")
+                  in self._columns(t)]
         for step in range(len(tables)):
             table = tables[(start + step) % len(tables)]
-            where, args = "ts<?", (cutoff,)
+            ts_col = SNAPSHOT_TS_COLUMNS.get(table, "ts")
+            where, args = "%s<?" % _quote(ts_col), (cutoff,)
             if table == "kalshi_snapshots" and "source" in \
                     self._columns(table):
                 where += " AND COALESCE(source,'live')<>'historical'"
             rows = list(self._rows_iter(
                 "SELECT rowid AS _rid, * FROM %s WHERE %s "
-                "ORDER BY ts LIMIT ?" % (_quote(table), where),
+                "ORDER BY %s LIMIT ?" % (_quote(table), where,
+                                         _quote(ts_col)),
                 args + (budget,)))
             if not rows:
                 continue
@@ -3131,6 +3152,11 @@ class RecordsKeeper:
             path = self._archive_db_slice(table, rows, now, cutoff)
             gone = self._delete_verified(
                 table, rows, self._hashes(table, rows))
+            if ts_col != "ts":
+                # The rollups key on "ts"; carry this table's own
+                # time column under that name so its counts and
+                # archived times read exactly like the family's.
+                gone = [dict(r, ts=r[ts_col]) for r in gone]
             self._rollup_counts(table, gone)
             self._note_archived_ts(table, gone, now)
             if table == "arb_scans" and gone:
@@ -3445,6 +3471,41 @@ class RecordsKeeper:
                                     "writer's own housekeeping rule"})
         self.db.commit()
         return {"provider_cache": len(rows)}
+
+    def _slice_cycle_log(self, now):
+        """The watcher cycle log (v2.4.19): written every cycle,
+        read by no program -- a person or the monitor reads
+        recent cycles when a stall is being diagnosed. Finished
+        rows past the keeper's window archive compressed and
+        their per-day counts roll up, so the totals stay true
+        forever. A row with no finish time NEVER moves, at any
+        age: it is the stall watchdog's evidence that a cycle
+        started and never finished."""
+        table = "watcher_cycle_log"
+        if table not in self._tables():
+            return {}
+        budget = self._param_int("slice_row_budget")
+        cutoff = _day_start(now - self._param_float(
+            "cycle_log_live_days") * 86400)
+        rows = list(self._rows_iter(
+            "SELECT rowid AS _rid, * FROM %s WHERE finished "
+            "IS NOT NULL AND started<? ORDER BY started LIMIT ?"
+            % _quote(table), (cutoff, budget)))
+        if not rows:
+            return {}
+        path, digest, hashes = self._archive_gz_slice(
+            table, rows, now, "cycle-log")
+        gone = self._delete_verified(table, rows, hashes)
+        # The rollups key on "ts"; the log's saved time is its
+        # start, carried under that name like the orderbooks'.
+        stamped = [dict(r, ts=r["started"]) for r in gone]
+        self._rollup_counts(table, stamped)
+        self._note_archived_ts(table, stamped, now)
+        self._note_horizon(table, cutoff, now)
+        self._ledger(now, table, "jsonl.gz", path, len(gone),
+                     digest, {"cutoff": cutoff})
+        self.db.commit()
+        return {table: len(gone)}
 
     # -- verification in rotation -----------------------------------------
     def _verify_chunk(self, table, state, budget, now):
@@ -3891,7 +3952,9 @@ class RecordsKeeper:
                      ("decisions", lambda: self._slice_decisions(now)),
                      ("candidates", lambda: self._slice_candidates(now)),
                      ("swarm", lambda: self._slice_swarm(now)),
-                     ("cache", lambda: self._slice_cache(now)))
+                     ("cache", lambda: self._slice_cache(now)),
+                     ("cycle_log",
+                      lambda: self._slice_cycle_log(now)))
             step_seconds = {}
             step_rows = {}
 
