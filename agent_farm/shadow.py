@@ -336,66 +336,57 @@ def _kalshi_work(item):
                     best = (side, chance, edge, ask)
     verdict = ("shadow_pick" if best and best[2] > bar
                else "no_model" if prob is None else "no_edge")
-    # No intent and no size here: this worker is pure and touches
-    # no database, and the size now comes from the sizing worker
-    # (sizing.py), which reads the family's own settled record.
-    # The main thread sizes the decision and builds the intent
-    # in kalshi_decision's record step (_kalshi_intent).  The
-    # flat half Kelly on the allowance that used to stand here
-    # is gone: a family whose measured record earns no size
-    # gets no paper pick, with the worker's numbers recorded on
-    # the decision.
+    intent = None
+    if verdict == "shadow_pick":
+        side, chance, edge, ask = best
+        qty = numbers[side]["ask_qty"]
+        # Paper size from the ONE allowance, not the $10 research
+        # unit the shadow row keeps: half Kelly on the model's own
+        # edge after the exact fee, capped by real depth and the
+        # shown per-trade cap. Risk then applies evidence, learning,
+        # cash and the meaningful floor.
+        cost = ask + 0.07 * ask * (1 - ask)
+        kelly = max(0.0, (chance - cost) / (1.0 - cost)) if cost < 1 else 0.0
+        target = 0.5 * kelly * float(item.get("allowance") or 0.0)
+        contracts = int(min(qty, target / cost)) if cost else 0
+        while contracts and contracts * ask \
+                + taker_fee(contracts, ask) > target + 1e-9:
+            contracts -= 1
+        fee = taker_fee(contracts, ask)
+        intent = capital.make_intent(
+            intent_key="shadow:%s:%s:%s" % (item["variant_id"],
+                                             item["symbol"], close),
+            variant_id=item["variant_id"], lane="kalshi",
+            symbol=item["symbol"], side=side, price=ask,
+            fee_schedule_version=KALSHI_FEE_VERSION,
+            capacity_dollars=round(contracts * ask + fee, 6),
+            # The model's own edge, named unproven; its standard
+            # error is not known, so uncertainty stays None.
+            expectancy_dollars=round(contracts * (chance - ask)
+                                     - fee, 6),
+            expectancy_source="shadow model edge, unproven",
+            uncertainty_dollars=None,
+            holding_days=max(left, 0.0) / DAY, data_ts=at,
+            max_data_age_seconds=180,
+            correlation_group="kalshi-btc-%s" % side,
+            signal_ts=close, shadow_state="pending_fill",
+            max_loss_dollars=round(contracts * ask + fee, 6),
+            loss_policy="full_stake", quantity=contracts,
+            edge=edge, base_edge_bar=bar, seconds_left=left,
+            vol_1h=numbers.get("vol_1h"),
+            spread=(round(numbers["yes"]["ask"]
+                          + numbers["no"]["ask"] - 1.0, 6)
+                    if "yes" in numbers and "no" in numbers
+                    else None),
+            model_prob=chance, claimed_fee_dollars=fee,
+            fee_kind="taker", source="kalshi-recorded-book",
+            invalidation="the window settles; the decision edge "
+            "was the whole claim, there is no stop",
+            exit_plan="settlement at full stake, fee included")
     return {"variant_id": item["variant_id"], "symbol": item["symbol"],
             "verdict": verdict, "numbers": numbers,
             "best": list(best) if best else None, "at": at,
-            "close": close, "intent": None}
-
-
-def _kalshi_intent(item, numbers, side, chance, edge, ask,
-                   contracts, sized):
-    """The paper-capital intent for one shadow-Kalshi decision,
-    built in the main thread at the size the sizing worker gave
-    (sizing.py): contracts is the worker's quantity, cut only
-    by the real book's depth.  The intent carries the sizing
-    dict so Risk allocates by it and the pick's numbers can
-    show it."""
-    fee = taker_fee(contracts, ask)
-    return capital.make_intent(
-        intent_key="shadow:%s:%s:%s" % (item["variant_id"],
-                                         item["symbol"],
-                                         item["close"]),
-        variant_id=item["variant_id"], lane="kalshi",
-        symbol=item["symbol"], side=side, price=ask,
-        fee_schedule_version=KALSHI_FEE_VERSION,
-        capacity_dollars=round(contracts * ask + fee, 6),
-        # The model's own edge, named unproven; its standard
-        # error is not known, so uncertainty stays None.
-        expectancy_dollars=round(contracts * (chance - ask)
-                                 - fee, 6),
-        expectancy_source="shadow model edge, unproven",
-        uncertainty_dollars=None,
-        holding_days=max(item["seconds_left"], 0.0) / DAY,
-        data_ts=item["at"],
-        max_data_age_seconds=180,
-        correlation_group="kalshi-btc-%s" % side,
-        signal_ts=item["close"], shadow_state="pending_fill",
-        max_loss_dollars=round(contracts * ask + fee, 6),
-        loss_policy="full_stake", quantity=contracts,
-        edge=edge, base_edge_bar=(KALSHI_EDGE_BAR
-                                  if item.get("edge_bar") is None
-                                  else float(item["edge_bar"])),
-        seconds_left=item["seconds_left"],
-        vol_1h=numbers.get("vol_1h"),
-        spread=(round(numbers["yes"]["ask"]
-                      + numbers["no"]["ask"] - 1.0, 6)
-                if "yes" in numbers and "no" in numbers
-                else None),
-        model_prob=chance, claimed_fee_dollars=fee,
-        fee_kind="taker", source="kalshi-recorded-book",
-        sizing=sized,
-        invalidation="the window settles; the decision edge "
-        "was the whole claim, there is no stop",
-        exit_plan="settlement at full stake, fee included")
+            "close": close, "intent": intent}
 
 
 def kalshi_decision(farm, result, now):
@@ -444,49 +435,6 @@ def kalshi_decision(farm, result, now):
     def record(results):
         r = results[0].value
         numbers, verdict = r["numbers"], r["verdict"]
-        intent = None
-        if verdict == "shadow_pick":
-            # Sizing, in the main thread (the worker that judged
-            # the decision is pure and touches no database): the
-            # sizing worker (sizing.py) sizes this family -- the
-            # variant's own settled shadow-kalshi record --
-            # against the Kalshi platform's own cash.  Not sized
-            # means no paper pick: the shadow row below still
-            # records the signal, and the worker's reason is
-            # written on the decision's numbers, the way this
-            # path records every refusal.
-            side, chance, edge, ask = r["best"]
-            from . import money as _money
-            from . import sizing as _sizing
-            platform_cash = _money.cash_available(farm.db, "kalshi")
-            if platform_cash is None:
-                sized = {"sized": False,
-                         "reason": "the Kalshi platform account "
-                         "is not started, so no paper size"}
-            else:
-                sized = _sizing.size_for(
-                    farm, lane="shadow-kalshi", family=variant,
-                    prob=chance, price=ask,
-                    fee_per_unit=_money.kalshi_taker_fee(1, ask),
-                    platform_cash=platform_cash, min_qty=1, now=now)
-            numbers["sizing"] = sized
-            if not sized.get("sized"):
-                numbers["sizing_refusal"] = (
-                    sized.get("reason")
-                    or "the sizing worker stood this family down "
-                    "on its measured record")
-            else:
-                contracts = int(min(
-                    numbers[side]["ask_qty"],
-                    int(sized.get("qty") or 0)))
-                if contracts < 1:
-                    numbers["sizing_refusal"] = (
-                        "the real book's depth holds no whole "
-                        "contract at the sized price")
-                else:
-                    intent = _kalshi_intent(
-                        item, numbers, side, chance, edge, ask,
-                        contracts, sized)
         farm.ex("INSERT OR IGNORE INTO shadow_decisions "
                 "VALUES(?,?,?,?,?,?)",
                 (variant, ticker, str(close), at, verdict,
@@ -511,7 +459,7 @@ def kalshi_decision(farm, result, now):
              "maximum loss, fill is the next recorded book, "
              "unconditional. Evidence-sized paper if Risk allows."
              % (chance * 100, ask * 100, edge * 100), now, now))
-        out.update(side=side, edge=edge, intent=intent)
+        out.update(side=side, edge=edge, intent=r["intent"])
         return {"decision": out, "rows": 2}
 
     job = hive.run_job(
@@ -1370,7 +1318,6 @@ def create_shadow_paper(farm, intents, capital_out, now):
         numbers = {"strategy_variant_id": shadow["variant_id"],
                    "shadow_pick_id": shadow["id"],
                    "signal_ts": shadow["signal_ts"],
-                   "sizing": intent.get("sizing"),
                    "source": shadow["source"],
                    "fee_schedule_version":
                    shadow["fee_schedule_version"],

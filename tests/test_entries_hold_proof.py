@@ -167,72 +167,21 @@ class Hold(Case):
 
 class Proof(Case):
     def test_kalshi_15m_unproven_gets_meaningful_paper(self):
-        # Name kept for history; the behavior it named is gone.
-        # Rule 2 (the subject WAS the old sizing culture): this
-        # test used to assert that an unproven family still got
-        # "meaningful paper" -- $6.25 at the governor's 0.10
-        # floor fraction times the proof book's fixed 0.75
-        # factor. v2.4.8 abolished that world (governor
-        # principle: no fixed factor may size a pick): the
-        # sizing worker sizes only from the family's own
-        # measured record, so an unproven Dynamic swarm family
-        # -- no graded record, no per-$ proof record -- stands
-        # down at $0 with the sizing reason recorded on the
-        # pick, and only a proven record earns a real size
-        # (seeded below, the same fixture the qualified-variant
-        # test beside this one uses).
         rows = self.p.evaluate([cand()], NOW)
         self.assertEqual(len(rows), 1)
-        self.assertEqual(rows[0]["evidence_class"], "unproven")
-        self.assertEqual(rows[0]["dollars"], 0.0)
-        pick = self.p.picks()[0]
-        self.assertEqual(pick["state"], "refused")
-        self.assertIn("stands down: no graded record and no "
-                      "proof record", pick["reason"])
-        # A proven record for the same family -> real size.
-        record_proof(self.farm, "Dynamic swarm", 200, 0.05, 0.02,
-                     5.0, data_snapshot_id="test-snapshot",
-                     fee_schedule_version="test-fee-v1",
-                     notes="per-$ sizing fixture: returns per "
-                     "$1 staked after fees", now=NOW)
-        from agent_farm.money import PLATFORMS
-        self.farm.ex("CREATE TABLE IF NOT EXISTS "
-                     "platform_accounts(platform TEXT PRIMARY "
-                     "KEY, start REAL NOT NULL, ts REAL NOT NULL)")
-        for plat in PLATFORMS:
-            self.farm.ex(
-                "INSERT INTO platform_accounts(platform,start,"
-                "ts) VALUES(?,?,?) ON CONFLICT(platform) DO "
-                "UPDATE SET start=excluded.start",
-                (plat, 1000.0 if plat == "kalshi" else 0.0, NOW))
-        rows = self.p.evaluate([cand()], NOW)
-        self.assertEqual(len(rows), 1)
+        # Real, not dust. Under the Phase 2 sizing governor an
+        # unproven lane sizes at the 0.10 floor fraction, which
+        # makes this pick $6.25 on the test allowance (the old
+        # multiplier stack made it larger); the floor assertion
+        # follows the approved governor policy, as in
+        # test_paper_money.
         self.assertGreater(rows[0]["dollars"], 5.0)
+        self.assertEqual(rows[0]["evidence_class"], "unproven")
+        self.assertEqual(rows[0]["proof_size_factor"], 0.75)
         self.assertEqual(self.p.picks()[0]["state"], "pending")
 
     def test_qualified_variant_may_enter_and_decay_benches_it(self):
         qualify(self.farm, "kalshi-btc-normal-curve-15m-v1", "kalshi")
-        # v2.4.8: entry dollars come from the sizing worker,
-        # from the pick family's own measured record
-        # (sizing.py) against the Kalshi platform's own cash;
-        # seed both (per-$ proof record for the Dynamic swarm
-        # family; the platform pin, as test_paper_money does),
-        # throwaway database only.
-        record_proof(self.farm, "Dynamic swarm", 200, 0.05, 0.02,
-                     5.0, data_snapshot_id="test-snapshot",
-                     fee_schedule_version="test-fee-v1",
-                     notes="per-$ sizing fixture: returns per "
-                     "$1 staked after fees", now=NOW)
-        from agent_farm.money import PLATFORMS
-        self.farm.ex("CREATE TABLE IF NOT EXISTS "
-                     "platform_accounts(platform TEXT PRIMARY "
-                     "KEY, start REAL NOT NULL, ts REAL NOT NULL)")
-        for plat in PLATFORMS:
-            self.farm.ex(
-                "INSERT INTO platform_accounts(platform,start,"
-                "ts) VALUES(?,?,?) ON CONFLICT(platform) DO "
-                "UPDATE SET start=excluded.start",
-                (plat, 1000.0 if plat == "kalshi" else 0.0, NOW))
         self.assertGreater(self.p.evaluate([cand()], NOW)[0]["dollars"], 0)
         record_proof(self.farm, "kalshi-btc-normal-curve-15m-v1", 200,
                      -0.01, -0.02, 0.0, beats_cash=False,

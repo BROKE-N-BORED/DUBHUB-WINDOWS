@@ -218,60 +218,6 @@ VARIANTS = {platform: sorted({v for (p, v) in PRIORS if p == platform})
             for platform in PLATFORMS}
 VARIANTS["kalshi"] = ["registered", "setup"]
 
-# SANE BOUNDS (v2.4.7, audit 2026-12-20 §2.1): hard limits a learned
-# value may NEVER cross, however the graded record totals. The
-# analyst above may still set any value INSIDE these bounds
-# directly from its record -- the step-cap ban stands -- but on
-# 2026-12-20 the live record had run several gates into a wall no
-# real market can pass: the coin ATR band collapsed to a single
-# point (lo = hi = 0.910642), the spread ceilings reached exactly
-# 0.0, the coin volume floor reached $244,321,398 against a
-# $1,000,000 prior, and Polymarket's liquidity floor reached
-# $31,062.64 against a $1,000 prior with its probability band's
-# high end cut to 0.304 against a 0.12-0.88 prior band. Each bound
-# below is derived from that parameter's own prior, cited inline:
-# floors may rise to at most 10x their prior, caps keep a floor
-# above zero, a probability band's high end may never fall below
-# the midpoint (a band that admits no above-even chance is a
-# wall, not a band), and each band keeps a minimum width, held
-# as a pair in params_for (BAND_MIN_WIDTH): the ATR band can
-# never again be the single point it was on XP, and the
-# probability band can never shrink under 0.05.
-SANE_BOUNDS = {
-    "edge_bar": (0.001, 0.25),          # priors 0.03 / 0.04
-    "min_edge_pct": (0.1, 25.0),        # setup presets 1.5-8 (%)
-    "prob_band_lo": (0.02, 0.85),       # prior 0.12
-    "prob_band_hi": (0.50, 0.98),       # prior 0.88, floor = midpoint
-    "vol_robust": (0.02, 0.80),         # prior 0.20
-    "scan_liquidity": (100.0, 10000.0),     # prior $1,000, cap 10x
-    "scan_min_volume": (100000.0, 10000000.0),  # prior $1M, cap 10x
-    "scan_max_spread_pct": (0.05, 2.0),     # prior 0.5%, floor > 0
-    "candidate_max_spread": (0.0005, 0.02),  # prior 0.005, floor > 0
-    "scan_atr_lo_pct": (0.01, 2.5),     # prior 0.03
-    "scan_atr_hi_pct": (0.05, 5.0),     # prior 3.0
-    "max_open_per_coin": (1, 5),        # prior 1
-}
-
-# Minimum width of a learned band, enforced on the pair: (low
-# param, high param) -> (minimum width, absolute ceiling of the
-# high end). A band narrower than this is widened at the high
-# end first, then at the low end if the ceiling is reached.
-BAND_MIN_WIDTH = {
-    ("scan_atr_lo_pct", "scan_atr_hi_pct"): (0.25, 5.0),
-    ("prob_band_lo", "prob_band_hi"): (0.05, 0.98),
-}
-
-
-def sane_clamp(param, value):
-    """One value held inside its SANE_BOUNDS (and, for a parameter
-    with no sane entry, returned unchanged). None stays None."""
-    if value is None:
-        return None
-    bounds = SANE_BOUNDS.get(param)
-    if bounds is None:
-        return value
-    return _clamp(float(value), bounds[0], bounds[1])
-
 
 def _num(value):
     try:
@@ -322,52 +268,9 @@ def params_for(farm, platform, variant, create=True):
                     "VALUES(?,?,?,?,?,1)",
                     (platform, variant, param, prior, 0.0))
                 stored[param] = prior
-    raw_stored = dict(stored)
-    # Band pairs: a minimum width held on the pair itself, so a
-    # band can never collapse to a point even when each end sits
-    # inside its own single-value bounds.
-    for (lo_param, hi_param), (min_width, ceiling) in \
-            BAND_MIN_WIDTH.items():
-        if lo_param in stored or lo_param in priors:
-            lo_v = stored.get(lo_param, priors.get(lo_param))
-            hi_v = stored.get(hi_param, priors.get(hi_param))
-            if lo_v is not None and hi_v is not None:
-                lo_v = sane_clamp(lo_param, lo_v)
-                hi_v = sane_clamp(hi_param, hi_v)
-                if hi_v - lo_v < min_width - 1e-9:
-                    hi_v = min(ceiling, lo_v + min_width)
-                    if hi_v - lo_v < min_width - 1e-9:
-                        lo_v = hi_v - min_width
-                    stored[lo_param] = lo_v
-                    stored[hi_param] = hi_v
-    out = {}
-    for param, prior in priors.items():
-        value = stored.get(param)
-        value = prior if value is None else value
-        clamped = sane_clamp(param, value)
-        if clamped is not None and clamped != value:
-            # One-time repair (v2.4.7): a stored value outside its
-            # sane bounds is clamped back inside, in the record
-            # itself, the first time a writing reader sees it.
-            # Only the parameter value changes -- paper money and
-            # trade history are never touched by this repair.
-            value = clamped
-        if create and param in raw_stored \
-                and raw_stored[param] is not None \
-                and value != raw_stored[param]:
-            # The repair (single bound or band-pair widening)
-            # changed a stored value: write the repaired value
-            # back, once, so the record itself is sane.
-            try:
-                farm.ex(
-                    "UPDATE edge_params SET value=?, "
-                    "version=version+1 WHERE platform=? AND "
-                    "variant=? AND param=?",
-                    (value, platform, variant, param))
-            except Exception:
-                pass
-        out[param] = value
-    return out
+    return {param: (stored.get(param) if stored.get(param) is not None
+                    else prior)
+            for param, prior in priors.items()}
 
 
 def value_for(farm, platform, variant, param, create=False):
@@ -815,9 +718,6 @@ class EdgeAnalyst:
         else:
             lo, hi = DOMAIN.get(param, (None, None))
         target = _clamp(float(target), lo, hi)
-        # Sane bounds bind every set, not only repairs: a learned
-        # value is never written outside them (v2.4.7, audit §2.1).
-        target = sane_clamp(param, target)
         if param in INT_PARAMS:
             target = int(round(target))
             if target == int(before):

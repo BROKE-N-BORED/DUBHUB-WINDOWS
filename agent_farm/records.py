@@ -1622,53 +1622,6 @@ class RecordsKeeper:
             group["table"],
             {c: r.get(c) for c in group["columns"]}) == group["hash"]
 
-    def _sweep_gate(self, now):
-        """The duplicate sweep's verification gate, in the shape
-        _integrity() returns -- proportionate to the record and
-        scoped to what the sweep touches.
-
-        On a small record the full integrity check is cheap and
-        stays: the crew's own full_check_max_pages line, the same
-        line the daily pass (run_due) already gates on. On a
-        large one, a full integrity_check plus a full
-        foreign_key_check reads the whole database end to end;
-        on XP's 2.3 GB record on a spinning disk that gate read
-        over 14 GB without finishing in twenty minutes, so the
-        sweep it guarded never ran at all. There the gate is the
-        rotating verification the storage design already trusts,
-        read for the tables the sweep can touch (EXACT_TABLES):
-        a table's completed rotation read decoded every row end
-        to end, reconciled its index counts and checked that
-        table's own foreign keys (see _verify_finish) -- the
-        same checks, scoped to the sweep's ground instead of the
-        whole database. One bounded verification slice runs
-        first, so the verdicts the gate reads are as fresh as
-        this pass can make them. A swept table standing failed
-        closes the gate; a swept table the rotation has not
-        reached yet does not (the rotation is the check now, and
-        the coverage is stated in the messages)."""
-        if self._page_count() <= self._param_int(
-                "full_check_max_pages"):
-            gate = self._integrity()
-            gate["gate"] = "full"
-            return gate
-        self.verify_slice(now)
-        states = {r["table_name"]: r for r in self._rows(
-            "SELECT * FROM records_verify_state")}
-        swept = [t for t in EXACT_TABLES if t in self._tables()]
-        bad = [t for t in swept if states.get(t)
-               and states[t].get("last_ok") == 0]
-        verified = sum(1 for t in swept if states.get(t)
-                       and states[t].get("last_ok") == 1)
-        messages = (
-            ["rotating verification found problems in swept "
-             "table(s): %s" % ", ".join(bad)] if bad else
-            ["rotating verification: %d of %d swept tables "
-             "verified" % (verified, len(swept))])
-        return {"ok": not bad, "messages": messages,
-                "foreign_key_problems": [], "gate": "rotation",
-                "swept_tables": swept, "verified": verified}
-
     def clean(self, backup=True, now=None):
         """Remove exact copies of recorded logs, and nothing else.
 
@@ -1678,13 +1631,10 @@ class RecordsKeeper:
         changed after the backup -- or a copy that only appeared
         after it -- is left for the next pass. No copies means no
         backup and no removal. backup=False is refused outright.
-        The sweep runs only behind its verification gate (see
-        _sweep_gate); a gate that fails stands the sweep down
-        with the reason recorded, and nothing is removed.
         """
         now = time.time() if now is None else now
         with self.farm.lock:
-            return self._clean(now, backup, self._sweep_gate(now))
+            return self._clean(now, backup, self._integrity())
 
     def _clean(self, now, backup, integrity):
         refused = {"ok": False, "removed": 0, "groups": 0, "by_table": {},
@@ -1694,14 +1644,6 @@ class RecordsKeeper:
                         text="Cleanup without a backup first is refused. "
                              "Nothing was removed.")
         if not integrity["ok"]:
-            self._audit("clean", now,
-                        detail={"removed": 0, "groups": 0,
-                                "by_table": {},
-                                "refused": "integrity",
-                                "gate": integrity.get("gate", "full"),
-                                "messages": integrity.get(
-                                    "messages", [])})
-            self.db.commit()
             return dict(refused, reason="integrity",
                         integrity=integrity,
                         text="The records database failed its integrity "
@@ -3762,21 +3704,15 @@ class RecordsKeeper:
         """Size the next archive slices from this pass's measured
         cost on this database. The v242 row budget was a prior: on
         a slow disk one 20,000-row slice can itself run for
-        minutes, so the standing budget is set to the rows that
-        fit one slice's share of the pass budget at the measured
-        seconds per row -- in whichever direction the measurement
-        points. It shrinks when the measured cost rises, and it
-        grows back when the measured cost falls: a budget fitted
-        during one congested hour and then held forever while the
-        disk sits idle starves the slices exactly as surely as an
-        oversized slice stalls a pass (the v2.4.9 record: fitted
-        down to 282 rows on XP's disk under load, never refitted
-        up, and a 371,986-row backlog outran the passes for
-        days). Measurements too small to time reliably leave the
-        standing budget alone; the pass deadline still guards the
-        total. The measurement and the decision are written to
-        records_params with their basis, so the sizing is the
-        crew's own record, not a constant."""
+        minutes, so when the measured seconds per row say a slice
+        would overrun its share of the pass budget, the budget is
+        reduced to the rows that fit that share. Measurements too
+        small to time reliably, and slices already inside their
+        share, leave the standing budget alone; this worker only
+        ever shrinks toward the measured fit, and the pass
+        deadline still guards the total. The measurement and the
+        decision are written to records_params with their basis,
+        so the sizing is the crew's own record, not a constant."""
         archive_names = ("snapshots", "ledger", "decisions",
                          "candidates", "swarm", "cache")
         rows = sum(int(step_rows.get(name) or 0)
@@ -3819,7 +3755,7 @@ class RecordsKeeper:
             "storage_measured_seconds", repr(measured_seconds),
             "Cumulative measured seconds spent moving those rows "
             "on this database.", now)
-        if fitted != current:
+        if fitted < current:
             result["after"] = max(1, fitted)
             self._set_param(
                 "slice_row_budget", str(result["after"]),
@@ -3827,30 +3763,20 @@ class RecordsKeeper:
                 "on this database: %d rows in %.3f seconds "
                 "(%.6f seconds per row over %d measured rows); "
                 "one slice is fitted to %.3f seconds, its share of "
-                "the %.1f-second pass budget. The fit is applied "
-                "in both directions: %s."
+                "the %.1f-second pass budget."
                 % (rows, seconds, seconds_per_row, measured_rows,
-                   target, float(budget_seconds),
-                   "the measured cost fell, so the slice grows "
-                   "back toward the fit" if fitted > current else
-                   "the measured cost rose, so the slice shrinks "
-                   "to the fit"), now)
+                   target, float(budget_seconds)), now)
         return result
 
     # -- the storage pass itself ---------------------------------------------
     def storage_pass(self, now=None, budget_seconds=25.0):
         """The records crew's storage pass, on its own cadence:
-        one verification slice, bounded slices of each archive
+        one verification slice, one bounded slice of each archive
         family, the expired-cache purge, and one vacuum slice.
-        The archive families slice in rounds: while the last
-        round still moved rows (a backlog remains) and the pass's
-        own deadline still has room, they slice again, so a pass
-        drains toward caught-up instead of advancing one slice
-        per family while the record grows faster. Every slice is
-        row-bounded and deadline-aware, so the pass can never
-        stall a trading cycle; what does not fit waits for the
-        next pass, still due. Nothing here touches an evidence
-        table."""
+        Every slice is row-bounded and deadline-aware, so the pass
+        can never stall a trading cycle; what does not fit waits
+        for the next pass, still due. Nothing here touches an
+        evidence table."""
         now = time.time() if now is None else now
         with self.farm.lock:
             last = self.farm.get_setting("records_storage_last", "")
@@ -3874,27 +3800,21 @@ class RecordsKeeper:
                      ("cache", lambda: self._slice_cache(now)))
             step_seconds = {}
             step_rows = {}
-
-            def run_step(name, step):
-                """One slice, timed and recorded like every slice
-                before it; returns the rows it moved. A family's
-                archive entry accumulates across rounds."""
+            for name, step in steps:
+                if time.monotonic() > deadline and name != "verify":
+                    out.setdefault("deferred", []).append(name)
+                    continue
                 step_started = time.monotonic()
-                moved_rows = 0
                 try:
                     result = step()
                     if name == "verify":
                         out["verify"] = result
                     elif result:
-                        family = out["archive"].setdefault(name, {})
+                        out["archive"][name] = result
                         if isinstance(result, dict):
-                            for table, n in result.items():
-                                if isinstance(n, int):
-                                    family[table] = family.get(
-                                        table, 0) + n
-                                    moved_rows += n
-                        step_rows[name] = step_rows.get(name, 0) \
-                            + moved_rows
+                            step_rows[name] = sum(
+                                int(v) for v in result.values()
+                                if isinstance(v, int))
                 except Exception as e:
                     out["errors"].append("%s: %s" % (name, e))
                     self._event(
@@ -3907,38 +3827,7 @@ class RecordsKeeper:
                                  "error_type": type(e).__name__,
                                  "error": str(e)}, now=now)
                 finally:
-                    step_seconds[name] = step_seconds.get(name, 0.0) \
-                        + (time.monotonic() - step_started)
-                return moved_rows
-
-            for name, step in steps:
-                if time.monotonic() > deadline and name != "verify":
-                    out.setdefault("deferred", []).append(name)
-                    continue
-                run_step(name, step)
-            # A slice that filled its row budget may be the front
-            # of a backlog, not the whole of it: one bounded slice
-            # per family per pass drains at the slice's pace while
-            # the record grows at its own, and on XP that gap
-            # compounded to a 371,986-row backlog the passes could
-            # never catch. So while the last round still moved
-            # rows -- the measured sign a backlog remains -- and
-            # this pass's own deadline still has room, the archive
-            # families slice again. The round that moves nothing
-            # is the caught-up round, and the deadline ends the
-            # pass either way; what genuinely does not fit stays
-            # due for the next pass.
-            rounds = 1
-            round_moved = sum(step_rows.values())
-            while round_moved > 0 and time.monotonic() < deadline:
-                round_moved = 0
-                for name, step in steps[1:]:
-                    if time.monotonic() > deadline:
-                        break
-                    round_moved += run_step(name, step)
-                if round_moved:
-                    rounds += 1
-            out["rounds"] = rounds
+                    step_seconds[name] = time.monotonic() - step_started
             vacuum_started = time.monotonic()
             try:
                 out["vacuum"] = self._vacuum_slice(now)
@@ -3955,7 +3844,6 @@ class RecordsKeeper:
             out["slice_sizing"] = sizing
             self._audit("storage_pass", now, detail={
                 "moved": moved, "archive": out["archive"],
-                "rounds": rounds,
                 "seconds": out["seconds"],
                 "step_seconds": step_seconds,
                 "slice_sizing": sizing,

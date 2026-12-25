@@ -127,32 +127,6 @@ class Case(unittest.TestCase):
             self.farm.ex("INSERT OR REPLACE INTO scout_series(ticker) "
                          "VALUES(?)", (ticker,))
         self.farm.set_setting("trading_scout_series_ts", repr(NOW))
-        # v2.4.8: Kalshi picks are sized by the sizing worker
-        # from the family's own measured record (sizing.py); a
-        # family with no record stands down at $0.  Seed the
-        # per-$ proof record the worker reads for the Dynamic
-        # swarm family (positive, positive lower bound) and the
-        # Kalshi platform's own starting cash (the farm's
-        # one-time platform migration ran before these typed
-        # limits were saved, so pin it directly, as
-        # test_paper_money does), throwaway database only.
-        from agent_farm.control import record_proof
-        from agent_farm.picks import MAIN_RULE
-        record_proof(self.farm, MAIN_RULE, 200, 0.05, 0.02, 5.0,
-                     data_snapshot_id="test-snapshot",
-                     fee_schedule_version="test-fee-v1",
-                     notes="per-$ sizing fixture: returns per "
-                     "$1 staked after fees", now=NOW)
-        from agent_farm.money import PLATFORMS
-        self.farm.ex("CREATE TABLE IF NOT EXISTS "
-                     "platform_accounts(platform TEXT PRIMARY "
-                     "KEY, start REAL NOT NULL, ts REAL NOT NULL)")
-        for plat in PLATFORMS:
-            self.farm.ex(
-                "INSERT INTO platform_accounts(platform,start,"
-                "ts) VALUES(?,?,?) ON CONFLICT(platform) DO "
-                "UPDATE SET start=excluded.start",
-                (plat, 1000.0 if plat == "kalshi" else 0.0, NOW))
 
     def tearDown(self):
         self.farm.db.close(); self.tmp.cleanup()

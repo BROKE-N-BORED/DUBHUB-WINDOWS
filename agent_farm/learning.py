@@ -113,9 +113,6 @@ CREATE TABLE IF NOT EXISTS learning_outcomes(
  features TEXT, record_ids TEXT, first_seen REAL, updated REAL);
 CREATE INDEX IF NOT EXISTS learning_outcomes_variant
  ON learning_outcomes(variant_id, band_key, signal_ts);
-CREATE INDEX IF NOT EXISTS learning_outcomes_shadow_closed
- ON learning_outcomes(source_kind, outcome_kind, state, variant_id,
- signal_ts);
 CREATE TABLE IF NOT EXISTS learning_adjustments(
  id INTEGER PRIMARY KEY, fingerprint TEXT UNIQUE, variant_id TEXT,
  band_key TEXT, kind TEXT, status TEXT, version INTEGER,
@@ -123,8 +120,6 @@ CREATE TABLE IF NOT EXISTS learning_adjustments(
  train_expectancy_fraction REAL, oos_expectancy_fraction REAL,
  oos_unadjusted_dollars REAL, oos_adjusted_dollars REAL,
  evidence TEXT, reason TEXT, created REAL, updated REAL);
-CREATE INDEX IF NOT EXISTS learning_adjustments_variant_status
- ON learning_adjustments(variant_id, status, band_key);
 CREATE TABLE IF NOT EXISTS learning_variant_proposals(
  proposal_id TEXT PRIMARY KEY, base_variant_id TEXT,
  proposed_variant_id TEXT, change TEXT, evidence TEXT,
@@ -152,21 +147,6 @@ def ensure_schema(farm):
             "id INTEGER PRIMARY KEY, ts REAL, sources TEXT, "
             "settings_before TEXT, settings_after TEXT, plain TEXT)")
         if have == len(_TABLES):
-            # Existing database: the aggregate indexes (v2.4.7,
-            # audit §2.6) still have to land -- SCHEMA below only
-            # runs when a table is missing. EXPLAIN on the
-            # 2026-12-18 copy showed adjustment_for's variant /
-            # status / band lookup and the closed-shadow scan
-            # running full scans before these existed.
-            farm.db.execute(
-                "CREATE INDEX IF NOT EXISTS "
-                "learning_outcomes_shadow_closed ON "
-                "learning_outcomes(source_kind, outcome_kind, "
-                "state, variant_id, signal_ts)")
-            farm.db.execute(
-                "CREATE INDEX IF NOT EXISTS "
-                "learning_adjustments_variant_status ON "
-                "learning_adjustments(variant_id, status, band_key)")
             return
         was = farm.db.in_transaction
         for statement in SCHEMA.split(";"):
@@ -870,18 +850,6 @@ def learning_cycle(farm, now=None):
         elif row["status"] == "rejected":
             out["rejected"].append(_plain_adjustment(row))
     out["decay"] = _decay(farm, rows, cfg, now)
-    # Real qualification, not a hard-coded False (v2.4.7): any
-    # variant whose active adjustments include a promote and whose
-    # own record meets capital_qualification's criteria qualifies.
-    try:
-        _variants = {r["variant_id"] for r in rows}
-        for _v in sorted(_variants):
-            _adj = adjustment_for(farm, _v)
-            if _adj.get("qualifies_capital"):
-                out["qualifies_capital"] = True
-                break
-    except Exception:
-        pass
     try:
         from . import analytics as _analytics
         out["analytics_model"] = _analytics.fit_predictor(farm, now)
@@ -897,15 +865,11 @@ def learning_cycle(farm, now=None):
     elif out["adjustments"] or out["decay"]:
         out["plain"] = ("%d active exact adjustment%s and %d decay "
                         "bench%s, each replayed on unseen outcomes; "
-                        "%s."
+                        "none of them qualifies capital."
                         % (len(out["adjustments"]),
                            "" if len(out["adjustments"]) == 1 else "s",
                            len(out["decay"]),
-                           "" if len(out["decay"]) == 1 else "es",
-                           "at least one variant qualifies capital "
-                           "on its own record"
-                           if out["qualifies_capital"] else
-                           "none of them qualifies capital"))
+                           "" if len(out["decay"]) == 1 else "es"))
     else:
         out["plain"] = ("Learning changed nothing: %d closed shadow "
                         "outcome%s, no exact band with %d independent "
@@ -937,66 +901,11 @@ def propose_shadow_variant(farm, base_variant_id, change, evidence,
                     "proposal_id=?", (proposal_id,))
 
 
-# Capital qualification (v2.4.7, audit 2026-12-20 §3A): before
-# this, adjustment_for returned qualifies_capital False
-# unconditionally, so a promote_candidate could NEVER qualify
-# capital by construction. The criteria below are real and are
-# computed from the variant's own closed shadow record:
-#   * at least QUALIFY_MIN_SETTLED closed taken shadow outcomes
-#     -- 30 is the codebase's own "enough trades to call a record
-#     proven" count (control.PROVEN_NEGATIVE_MIN_TRADES);
-#   * net dollars positive, and the mean pnl fraction at or above
-#     the pre-declared promote bar (learning_settings' promote,
-#     default +5% of dollars);
-#   * a win rate of at least QUALIFY_MIN_WIN_RATE -- a bare
-#     majority (50%) plus a margin, chosen because a coin-flip
-#     record must not qualify on expectancy arithmetic alone;
-#   * an ACTIVE promote_candidate adjustment for the variant, and
-#     no bench. This is learning's own qualification signal; the
-#     proof gate in control.py still decides registered capital.
-QUALIFY_MIN_SETTLED = 30
-QUALIFY_MIN_WIN_RATE = 0.55
-
-
-def capital_qualification(farm, variant_id, promote, bench):
-    """(qualifies, numbers) for one variant from its closed
-    shadow record. Pure read; no table is written."""
-    numbers = {"qualify_min_settled": QUALIFY_MIN_SETTLED,
-               "qualify_min_win_rate": QUALIFY_MIN_WIN_RATE}
-    if bench or not promote:
-        return False, numbers
-    cfg, _why = learning_settings(farm)
-    promote_bar = (cfg or {}).get("promote", DEFAULTS["promote"])
-    numbers["qualify_promote_bar"] = promote_bar
-    rows = []
-    if _exists(farm, "learning_outcomes"):
-        rows = _rows(
-            farm, "SELECT pnl, pnl_fraction FROM learning_outcomes "
-                  "WHERE variant_id=? AND source_kind='shadow' AND "
-                  "outcome_kind='taken' AND state='closed' AND "
-                  "pnl_fraction IS NOT NULL",
-            (str(variant_id),))
-    n = len(rows)
-    net = sum(float(r["pnl"] or 0) for r in rows)
-    wins = sum(1 for r in rows if (r["pnl"] or 0) > 0)
-    win_rate = (wins / n) if n else 0.0
-    mean_fraction = (sum(float(r["pnl_fraction"]) for r in rows) / n
-                     if n else 0.0)
-    numbers.update({"qualify_settled": n, "qualify_net": round(net, 6),
-                    "qualify_win_rate": round(win_rate, 6),
-                    "qualify_mean_fraction": round(mean_fraction, 6)})
-    qualifies = (n >= QUALIFY_MIN_SETTLED and net > 0
-                 and mean_fraction >= promote_bar
-                 and win_rate >= QUALIFY_MIN_WIN_RATE)
-    return qualifies, numbers
-
-
 def adjustment_for(farm, variant_id, features=None):
     """Bounded learning Risk/the allocator must apply to one
     future candidate.  Extra edges are never stacked (the larger
     of learning and approved Dreaming wins, capped at 5 cents);
-    a bench means size zero; a promote-candidate qualifies
-    capital only through capital_qualification's real criteria."""
+    a bench means size zero; promote-candidate never qualifies."""
     ensure_schema(farm)
     f = dict(features or {})
     reg = farm.one("SELECT * FROM strategy_registry WHERE "
@@ -1038,30 +947,17 @@ def adjustment_for(farm, variant_id, features=None):
     reason = " ".join(reasons) or (
         "No exact learning adjustment for this band; the proof "
         "gate alone decides capital.")
-    qualifies, qualify_numbers = capital_qualification(
-        farm, variant_id, promote, bench)
-    if qualifies:
-        reason = (reason + " This variant's own closed shadow "
-                  "record qualifies capital under the stated "
-                  "criteria (%d settled, net %+.2f, win rate "
-                  "%.0f%%, mean %+.2f%% of dollars)."
-                  % (qualify_numbers["qualify_settled"],
-                     qualify_numbers["qualify_net"],
-                     100 * qualify_numbers["qualify_win_rate"],
-                     100 * qualify_numbers["qualify_mean_fraction"]))
     numbers = {"learning_version": LEARNING_VERSION,
                "learning_band": band, "learning_bench": bench,
                "learning_size_factor": factor,
                "learning_extra_edge": extra,
                "learning_promote_candidate": promote,
-               "learning_qualifies_capital": qualifies,
                "dreaming_extra_edge": dreamed,
                "learning_reason": reason}
-    numbers.update(qualify_numbers)
     return {"variant_id": str(variant_id), "band_key": band,
             "bench": bench, "size_factor": factor,
             "extra_edge": extra, "promote_candidate": promote,
-            "qualifies_capital": qualifies, "reason": reason,
+            "qualifies_capital": False, "reason": reason,
             "adjustments": [_plain_adjustment(r) for r in rows],
             "dreaming_approved": dreaming, "numbers": numbers}
 

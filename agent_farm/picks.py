@@ -573,167 +573,8 @@ def kelly_dollars(c, allowance, fraction=None):
                  "fraction": fraction, "shrink": round(shrink, 3)}
 
 
-def _allocate_kalshi_sized(cands, limits, gov, farm, now=None):
-    """Kalshi binary sizing from the sizing worker (sizing.py).
-
-    The worker is the one sizing authority for binary picks: it
-    sizes each pick from its family's own measured record -- the
-    settled picks saved under the pick's rule -- shrunk by that
-    record's own sample size and spread, against the Kalshi
-    platform's own cash.  The old stack for this path is gone,
-    not layered underneath: no Kelly fraction from the governor
-    or the allocation analyst, no learned per-trade bound
-    (allocation.bound_for), no learned group bound, no
-    shared-bet shrink.  That is the governor principle in
-    allocation.py's voice: the worker that measured the record
-    decides the size, and a fixed factor or a second bound
-    stacked on top is how one pick once took a whole platform
-    while the rest shrank to pennies.  What stays is not
-    sizing: the governor's blocked verdict (a protection --
-    cooldown / lockout), the real book's depth as a physical
-    bound, whole contracts only, and at least a cent of
-    expected value after exact fees.  Platform cash is tracked
-    down as the batch's sized picks land, strongest expected
-    return per dollar first.  A family whose record earns no
-    size is refused with the worker's own numbers, through the
-    chain's normal refusal recording.  Coin campaigns never
-    come here: _allocate_coins sizes them, unchanged."""
-    from . import money as _money
-    from . import sizing as _sizing
-    allowance = float(limits["allowance"])
-    remaining = _money.cash_available(farm.db, "kalshi")
-    prepared = []
-    for c in cands:
-        p = c.get("p_used")
-        if p is None and c.get("calibrated_prob") is not None \
-                and c.get("price"):
-            p, weight = ev_mod.p_used(
-                c["calibrated_prob"], c["price"],
-                c.get("evidence_class"), c.get("evidence_n") or 0)
-            c = dict(c, p_used=p, model_weight=weight)
-        timing = c.get("dynamic_timing")
-        if timing is None and c.get("lane") == "kalshi" \
-                and c.get("seconds_left") is not None:
-            timing = dynamic_timing(c)
-            c = dict(c, dynamic_timing=timing)
-        prepared.append(c)
-
-    def strength(c):
-        if c.get("calibrated_prob") is not None and c.get("price"):
-            cost = c["price"] + fee_per(c["price"])
-            return ((c.get("p_used") or c["calibrated_prob"]) - cost) \
-                / cost if cost else 0.0
-        return c.get("edge") or 0.0
-
-    out = []
-    for c in sorted(prepared, key=lambda r: -strength(r)):
-        caps, dollars, contracts, expected = [], 0.0, 0.0, 0.0
-        how = {"p_used": c.get("p_used"),
-               "learning_factor": c.get("learning_factor", 1.0),
-               "evidence_class": c.get("evidence_class"),
-               "own_settings_basis": "this pick's chance, price, "
-               "exact fee, book, time, evidence and learning records"}
-        if c.get("dynamic_timing"):
-            how.update(timing_factor=c["dynamic_timing"]["size_factor"],
-                       time_factor=c["dynamic_timing"]["time_factor"],
-                       condition_factor=c["dynamic_timing"]
-                       ["condition_factor"],
-                       latest_safe_entry_seconds=c["dynamic_timing"]
-                       ["latest_safe_entry_seconds"])
-        g = (gov or {}).get(c.get("lane") or "kalshi")
-        if g:
-            how["governor"] = {
-                "fraction": g["fraction"],
-                "multiplier": g["multiplier"],
-                "blocked": bool(g["blocked"]),
-                "skill": g.get("skill"),
-                "samples": g.get("samples"),
-                "drawdown": g.get("drawdown"),
-                "reason": g.get("reason")}
-        price = c.get("price")
-        p = c.get("p_used")
-        if p is None:
-            p = c.get("calibrated_prob")
-        if g and g["blocked"]:
-            how["refusal"] = ("$0: the sizing governor has this "
-                              "lane paused -- %s"
-                              % (g.get("reason") or "protection"))
-        elif remaining is None:
-            how["refusal"] = ("$0: the Kalshi platform account is "
-                              "not started, so no size.")
-        elif not price or p is None:
-            how["refusal"] = ("$0: no executable price or no "
-                              "calibrated chance, so the sizing "
-                              "worker has nothing to size.")
-        else:
-            sized = _sizing.size_for(
-                farm, lane="kalshi",
-                family=c.get("rule") or MAIN_RULE,
-                prob=p, price=price,
-                fee_per_unit=_money.kalshi_taker_fee(1, price),
-                platform_cash=remaining, min_qty=1, now=now)
-            how["sizing"] = sized
-            if not sized.get("sized"):
-                how["refusal"] = "$0: " + (
-                    sized.get("reason")
-                    or "the sizing worker stood this family down "
-                    "on its measured record")
-            else:
-                contracts = float(int(sized.get("qty") or 0))
-                unit_cost = float(sized.get("unit_cost")
-                                  or (price + fee_per(price)))
-                if c.get("liquidity") is not None and unit_cost:
-                    # The real book's depth is a physical bound,
-                    # not a sizing opinion: never more contracts
-                    # than the book actually offers at passing
-                    # prices.
-                    depth_contracts = int(
-                        float(c["liquidity"]) / unit_cost)
-                    if contracts > depth_contracts:
-                        contracts = float(depth_contracts)
-                        caps.append("real book depth")
-                if contracts < 1:
-                    how["refusal"] = (
-                        "$0: the real book's depth holds no whole "
-                        "contract at the sized price. It stays "
-                        "cash.")
-                    contracts = 0.0
-                else:
-                    dollars = round(contracts * unit_cost, 2)
-                    expected = round(
-                        contracts * (p - unit_cost
-                                     - (c.get("fill_haircut")
-                                        or 0.0)), 4)
-                    if not ev_mod.worth_trading(expected):
-                        dollars, contracts = 0.0, 0.0
-                        how["refusal"] = (
-                            "$0: the whole claimed expected value "
-                            "is under a cent after exact fees -- "
-                            "activity, not a test.")
-                    else:
-                        remaining = round(
-                            max(0.0, remaining - dollars), 6)
-                        if caps:
-                            how["sizing"] = dict(
-                                sized, qty=int(contracts),
-                                dollars=dollars)
-        how["why_plain"] = how.get("refusal") or (
-            "Kalshi balance $%.0f. Sized by the sizing worker "
-            "from the %s family's own measured record. Limited "
-            "by %s."
-            % ((how.get("sizing") or {}).get("platform_cash")
-               or allowance,
-               c.get("rule") or MAIN_RULE,
-               ", ".join(caps) if caps else
-               "the family record and Kalshi's own cash"))
-        out.append(dict(c, dollars=dollars, contracts=contracts,
-                        max_loss=dollars,
-                        expected=expected, caps=caps, sizing=how))
-    return out
-
-
 def _allocate_proportional(cands, limits, room, groups, gov=None,
-                           alloc=None, farm=None, now=None):
+                           alloc=None):
     """Binary picks: fractional Kelly on the conservative chance
     under the sizing governor (governor.py), capped by the
     governor's per-trade cap, real book depth and actual cash --
@@ -763,26 +604,6 @@ def _allocate_proportional(cands, limits, room, groups, gov=None,
     percent of the whole pot. Without ``alloc`` (offline tests)
     the starting priors stand in, applied to the one allowance
     exactly as the old constants did."""
-    if farm is not None:
-        # The live path: Kalshi binary picks are sized by the
-        # sizing worker (sizing.py) from their family's measured
-        # record -- see _allocate_kalshi_sized.  The math below
-        # (governor/allocation Kelly and bounds) remains only
-        # for callers with no farm (offline tests) and for any
-        # non-Kalshi binary candidate, of which the chain
-        # currently produces none; coin campaigns are split out
-        # by allocate() before this function is ever called.
-        kalshi = [c for c in cands
-                  if (c.get("lane") or "kalshi") == "kalshi"]
-        rest = [c for c in cands
-                if (c.get("lane") or "kalshi") != "kalshi"]
-        out = _allocate_kalshi_sized(kalshi, limits, gov, farm,
-                                     now) if kalshi else []
-        if rest:
-            out += _allocate_proportional(rest, limits, room,
-                                          groups, gov=gov,
-                                          alloc=alloc)
-        return out
     from . import governor as _gov
     from . import allocation as _alloc
     from .money import platform_of_lane as _platform_of
@@ -1356,8 +1177,7 @@ def allocate(cands, limits, open_exposure=0.0, group_exposure=None,
         except Exception:
             alloc = None
     out = _allocate_proportional(others, limits, room, groups,
-                                 gov=gov, alloc=alloc, farm=farm,
-                                 now=now) if others else []
+                                 gov=gov, alloc=alloc) if others else []
     if coins:
         for r in out:
             key = r.get("group_key") or r.get("symbol")
@@ -1951,18 +1771,7 @@ class PickChain:
         cooldown = spans * tf_seconds
         last = (taken[-1].get("outcome_ts") or taken[-1]["created"]
                 if taken else None)
-        # The brake actually engages (v2.4.7, audit §3B): before
-        # this the computed streak/cooldown was discarded and
-        # brake_active was hard-coded False, so the block below
-        # could never execute. It engages exactly on its own
-        # computed terms -- the lane's own consecutive-loss streak
-        # at or over the brake count, while the cooldown (spans of
-        # this pick's own timeframe, counted from the last taken
-        # outcome) has not yet run out. Per lane and length only;
-        # never a daily-loss stop.
-        brake_active = bool(
-            taken and streak >= losses and last is not None
-            and (now - last) < cooldown)
+        brake_active = False  # learning adjusts this pick; no lane stop
         approved = {"extra_edge": 0.0, "items": []}
         try:
             from .dreaming import approved_learning_adjustments
@@ -2824,17 +2633,21 @@ class PickChain:
                         "does not justify a campaign.")
             else:
                 why = ("$%.2f (%s contracts), max loss $%.2f, expected %s$%.2f "
-                       "after fees. Sized by the sizing worker from "
-                       "this family's own measured record, against "
-                       "its platform's own cash%s. Not a certain "
-                       "safest or most profitable size."
+                       "after fees. Half Kelly on the conservative chance, "
+                       "shrunk for sample and uncertainty%s. Best estimated "
+                       "size under caps, not a certain safest or most "
+                       "profitable size."
                        % (c["dollars"], c["contracts"] or "-", c["max_loss"],
                           "-" if c["expected"] < 0 else "", abs(c["expected"]),
                           "; bound by " + ", ".join(c["caps"]) if c["caps"] else ""))
+                if c.get("dynamic_timing"):
+                    why += (" This pick's own time and conditions size it "
+                            "at %.0f%%; late or rough is smaller, never "
+                            "the same size for all."
+                            % (c["dynamic_timing"]["size_factor"] * 100))
                 if not c["dollars"]:
-                    why = c["sizing"].get("refusal") or (
-                        "$0: edge, accuracy, depth or remaining budget does "
-                        "not justify any size. " + why)
+                    why = ("$0: edge, accuracy, depth or remaining budget does "
+                           "not justify any size. " + why)
             self._role(c["id"], "Sizing/Allocator",
                        "pass" if c["dollars"] else "refuse", why,
                        dict(c["sizing"], caps=c["caps"],
@@ -2915,51 +2728,25 @@ class PickChain:
                 seconds_left=seconds_left, now=now)
         except Exception:
             return calibrated, None
-
-        def capped(out):
-            # The packet worker's negative evidence is a fact
-            # applied, not a hint the own-record blend may
-            # outvote (packet_learning.py): where it corrected
-            # this band's chance -- or a counter proven on
-            # held-out record stands the cell down -- the
-            # picker's number may not sit above the corrected
-            # one.  That includes the case the blend below
-            # never runs because the lane's own graded record
-            # is still empty (band n = 0): before this cap the
-            # corrected chance was discarded there and the
-            # pick went out at the uncorrected number.  One
-            # direction only, by construction: the cap can
-            # take confidence away, never add it.
-            if out is not None and band \
-                    and band.get("prob") is not None \
-                    and (band.get("packet_negative")
-                         or (band.get("packet_counter") or {})
-                         .get("kind") == "stand_down"):
-                return round(max(0.01, min(0.99, min(
-                    float(out), float(band["prob"])))), 6)
-            return out
-
         if not band or not band.get("n") or calibrated is None:
             steering = (band or {}).get("steering") or {}
             if steering.get("verdict") == "pulled" \
                     and price is not None:
-                return capped(round(max(0.01, min(0.99,
-                                            float(price))),
-                                    6)), band
-            return capped(calibrated), band
+                return round(max(0.01, min(0.99, float(price))),
+                             6), band
+            return calibrated, band
         steering = band.get("steering") or {}
         if steering.get("verdict") == "pulled" and price is not None:
-            return capped(round(max(0.01, min(0.99,
-                                        float(price))), 6)), band
+            return round(max(0.01, min(0.99, float(price))), 6), band
         n = band["n"]
         markets = band.get("markets") or n
         if band["prob"] > calibrated and markets < 100:
             # Under 100 independent markets a correction may only
             # take confidence away, never manufacture it (#409).
-            return capped(calibrated), band
+            return calibrated, band
         w = min(0.75, n / (n + 10.0))
         out = calibrated + w * (band["prob"] - calibrated)
-        return capped(round(max(0.01, min(0.99, out)), 6)), band
+        return round(max(0.01, min(0.99, out)), 6), band
 
     def _calibration(self, rule, model, price, now=None, asset="BTC",
                      timeframe=None, side="yes", seconds_left=None):

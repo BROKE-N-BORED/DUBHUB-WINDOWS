@@ -316,21 +316,7 @@ class Shadow(Case):
         out = shadow.shadow_cycle(self.farm, NOW, result)
         self.assertEqual(out["kalshi"]["verdict"], "shadow_pick")
         self.assertEqual(out["kalshi"]["hive"]["lead"], "shadow-kalshi")
-        # v2.4.8: the shadow-Kalshi paper size comes from the
-        # sizing worker (sizing.py) in the main thread.  This
-        # farm has no Kalshi platform account started, so the
-        # worker stands the family down before any intent
-        # reaches Risk: no capital cycle at all, and the
-        # stand-down reason is recorded on the decision's
-        # numbers (the shadow record itself still stands).
-        self.assertIsNone(out["capital"])
-        self.assertIsNone(out["kalshi"]["intent"])
-        decided = self.farm.one(
-            "SELECT numbers FROM shadow_decisions WHERE "
-            "variant_id=?", (out["kalshi"]["variant_id"],))
-        self.assertIn("not started",
-                      json.loads(decided["numbers"])
-                      ["sizing_refusal"])
+        self.assertEqual(out["capital"]["dollars"], 0.0)
         self.farm.ex(
             "INSERT INTO kalshi_orderbooks(ticker,receipt_ts,depth,"
             "yes_bids_json,no_bids_json) VALUES(?,?,50,?,?)",

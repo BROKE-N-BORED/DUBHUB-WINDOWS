@@ -6,11 +6,7 @@
    offset 0; on a slow connection the request room ran out at
    the same place each cycle, so markets past the first pages
    were never scanned -- the lane looked busy for 16+ hours on
-   XP while judging the same head of the list forever. The
-   position was an offset until v2.4.6, when Gamma's offset
-   wall (HTTP 422 at offset 2100) deadlocked the lane on XP
-   and discovery moved to keyset cursors; the legacy offset
-   row is retired on the first keyset check.
+   XP while judging the same head of the list forever.
 
 2. A failing edge analyst review is RECORDED in the result,
    never silently an empty move list (agent_farm/edge.py
@@ -31,13 +27,8 @@ UNIVERSE = 250
 
 
 class UniverseNet:
-    """A Gamma-shaped getter over a fixed 250-market list.
-
-    Discovery is keyset since v2.4.6: /markets/keyset takes an
-    after_cursor and answers {"markets": [...], "next_cursor":
-    ...}; the fake's cursor names the position it points at
-    ("c<pos>"), and the plain /markets call keeps honoring
-    limit/offset for the one tag page that still uses it."""
+    """A Gamma-shaped getter over a fixed 250-market list,
+    honoring limit/offset exactly as the real API does."""
 
     def __init__(self):
         self.calls = []
@@ -55,25 +46,18 @@ class UniverseNet:
         if "tag_id" in query:
             return []
         limit = int(query.get("limit", ["100"])[0])
-        if "/keyset" in url:
-            raw = query.get("after_cursor", [""])[0]
-            pos = int(raw[1:]) if raw.startswith("c") else 0
-            end = min(pos + limit, UNIVERSE)
-            return {"markets": [market(str(i + 1))
-                                for i in range(pos, end)],
-                    "next_cursor": ("c%d" % end) if end < UNIVERSE
-                    else None}
         offset = int(query.get("offset", ["0"])[0])
         return [market(str(i + 1))
                 for i in range(offset, min(offset + limit, UNIVERSE))]
 
-    def page_cursors(self):
+    def page_offsets(self):
         out = []
         for url in self.calls:
             query = urllib.parse.parse_qs(
                 urllib.parse.urlparse(url).query)
-            if "/keyset" in url:
-                out.append(query.get("after_cursor", [None])[0])
+            if "/markets" in url and "tag_id" not in query \
+                    and "id=" not in query:
+                out.append(int(query.get("offset", ["0"])[0]))
         return out
 
 
@@ -83,9 +67,9 @@ class TestPolymarketDiscoveryResumes(unittest.TestCase):
             farm, getter=net, clock=lambda: wall[0],
             sleeper=lambda s: None)
 
-    def meta(self, farm, key):
+    def offset_meta(self, farm):
         row = farm.one("SELECT value FROM polymarket_meta "
-                       "WHERE key=?", (key,))
+                       "WHERE key='discovery_offset'")
         return None if row is None else row["value"]
 
     def test_cycles_rotate_through_the_list_and_wrap(self):
@@ -94,7 +78,7 @@ class TestPolymarketDiscoveryResumes(unittest.TestCase):
         r1 = lane.poll_cycle(now=NOW, deadline_ts=NOW + 600.0,
                              market_limit=100)
         self.assertEqual(r1["markets"], 100)
-        self.assertEqual(self.meta(farm, "discovery_cursor"), "c100")
+        self.assertEqual(self.offset_meta(farm), "100")
         net.calls.clear()
         wall[0] = NOW + 3600
         r2 = lane.poll_cycle(now=NOW + 3600,
@@ -102,25 +86,20 @@ class TestPolymarketDiscoveryResumes(unittest.TestCase):
                              market_limit=100)
         # The second check starts where the first stopped --
         # markets 101..200, not the same 1..100 again.
-        self.assertEqual(net.page_cursors()[0], "c100")
+        self.assertEqual(net.page_offsets()[0], 100)
         self.assertEqual(r2["markets"], 100)
-        self.assertEqual(self.meta(farm, "discovery_cursor"), "c200")
+        self.assertEqual(self.offset_meta(farm), "200")
         net.calls.clear()
         wall[0] = NOW + 7200
         r3 = lane.poll_cycle(now=NOW + 7200,
                              deadline_ts=NOW + 7800.0,
                              market_limit=100)
-        self.assertEqual(net.page_cursors()[0], "c200")
+        self.assertEqual(net.page_offsets()[0], 200)
         self.assertEqual(r3["markets"], 50)
-        # A short page proved the list ended: back to the top
-        # (an empty stored cursor).
-        self.assertEqual(self.meta(farm, "discovery_cursor"), "")
+        # A short page proved the list ended: back to the top.
+        self.assertEqual(self.offset_meta(farm), "0")
 
-    def test_legacy_offset_row_is_retired(self):
-        # A farm upgraded from the offset lane carries a recorded
-        # offset -- 9999 here, past the end of the list and past
-        # Gamma's wall. The first keyset check ignores it, starts
-        # at the top, and removes the row.
+    def test_recorded_position_past_the_end_wraps(self):
         farm, net, wall = FakeFarm(), UniverseNet(), [NOW]
         pm.ensure_schema(farm)
         farm.ex("INSERT OR REPLACE INTO polymarket_meta VALUES(?,?)",
@@ -129,8 +108,7 @@ class TestPolymarketDiscoveryResumes(unittest.TestCase):
         r = lane.poll_cycle(now=NOW, deadline_ts=NOW + 600.0,
                             market_limit=100)
         self.assertEqual(r["markets"], 100)
-        self.assertIsNone(self.meta(farm, "discovery_offset"))
-        self.assertEqual(self.meta(farm, "discovery_cursor"), "c100")
+        self.assertEqual(self.offset_meta(farm), "100")
 
 
 class TestEdgeReviewFailureIsRecorded(unittest.TestCase):

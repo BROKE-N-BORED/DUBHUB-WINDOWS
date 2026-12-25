@@ -300,20 +300,6 @@ def build_overview(farm, now=None):
             values.append(
                 "Packet counters in force: %d proven on the "
                 "record." % counters)
-        if platform == "coins":
-            # The campaign family's stand-down, in plain
-            # words, read off the same proof records the
-            # opening path consults (family_evidence.py).
-            # It shows only while the record stands the
-            # family down; when newer evidence lifts it,
-            # the line is gone because the record says so.
-            try:
-                from . import family_evidence
-                fam = family_evidence.family_status(farm)
-            except Exception:
-                fam = None
-            if fam and fam.get("plain"):
-                values.append(fam["plain"])
         graded = _count(db, tables, "dynamic_picks",
                         "WHERE lane IN (%s) AND state IN "
                         "('settled','closed')"

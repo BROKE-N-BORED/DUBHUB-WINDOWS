@@ -18,22 +18,6 @@ class Loop(unittest.TestCase):
         for k,v in (("dyn_per_trade","5"),("dyn_exposure","6"),("dyn_correlation","7"),("dyn_trade_loss_pct","1"),("dyn_profit_pct","1")):
             self.farm.set_setting(k,v)
         self.now=time.time()
-        # v2.4.8: Kalshi picks are sized by the sizing worker
-        # from the family's own measured record (sizing.py); a
-        # family with no record stands down at $0.  Seed the
-        # record the worker reads for the "Rule" family --
-        # settled picks at +$0.50 a dollar after fees -- in
-        # this throwaway database only.  The loop test's own
-        # first pick then settles as a loss INSIDE that record,
-        # which is exactly what moves the next pick's size
-        # down (the record's lower bound falls), as asserted.
-        for i in range(20):
-            self.farm.ex(
-                "INSERT INTO dynamic_picks(created,lane,symbol,"
-                "rule,side,state,dollars,pnl) VALUES(?,?,?,?,"
-                "?,?,?,?)",
-                (self.now-100000+i,"kalshi","SEED-Rule","Rule",
-                 "yes","settled",10.0,5.0))
     def test_two_real_picks_different_own_settings(self):
         a=allocate([cand()],{"allowance":1000},cash=1000)[0]
         b=allocate([cand(symbol="W2",group_key="g2",price=.62,calibrated_prob=.78,spread=.04,uncertainty=.09,liquidity=300,seconds_left=240)],{"allowance":1000},cash=1000)[0]

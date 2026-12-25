@@ -45,8 +45,7 @@ import time
 
 from . import hive
 from .control import entries_held, hold_reason, paper_capital_verdict
-from .money import (meaningful_minimum, platform_money,
-                    platform_of_lane, unified_money)
+from .money import meaningful_minimum, unified_money
 from .fees import KALSHI_FEE_VERSION, fee_fraction, get_preset
 from .trading import taker_fee
 
@@ -62,13 +61,7 @@ INTENT_FIELDS = (
     "fee_schedule_version", "capacity_dollars",
     "expectancy_dollars", "uncertainty_dollars", "holding_days",
     "data_ts", "max_data_age_seconds", "correlation_group",
-    "max_loss_dollars", "loss_policy", "invalidation", "exit_plan",
-    # "sizing": the sizing worker's verdict (sizing.py), carried
-    # on the intent when the lane sized this pick through it.
-    # An intent with a sizing dict is allocated by that verdict
-    # (see plan_allocations); one without is allocated exactly
-    # as before.
-    "sizing")
+    "max_loss_dollars", "loss_policy", "invalidation", "exit_plan")
 
 SCHEMA = """
 CREATE TABLE IF NOT EXISTS capital_intents(
@@ -156,27 +149,15 @@ def portfolio_snapshot(farm):
                                            for r in rows), 6)}
     with farm.lock:
         m = unified_money(farm.db)
-        # Per-platform cash, read the same way (money.platform_money
-        # attributes the same unified figures to each platform):
-        # a sized intent (sizing.py) is bound by ITS platform's
-        # cash remaining, never the unified pool, so the context
-        # carries each platform's cash beside the unified figure.
-        pm = platform_money(farm.db) if m is not None else None
-    platform_cash = {}
-    if pm:
-        platform_cash = {p: d.get("cash") for p, d in
-                         (pm.get("platforms") or {}).items()}
     if m is None:
         return {"allowance": None, "realized": 0.0, "vault_dollars": 0.0,
                 "reserved_dollars": 0.0, "group_reserved": groups,
-                "spot_book": spot, "cash_dollars": None,
-                "platform_cash": platform_cash}
+                "spot_book": spot, "cash_dollars": None}
     return {"allowance": m["started"], "realized": m["finished_result"],
             "vault_dollars": m["vault"],
             "reserved_dollars": m["committed"],
             "group_reserved": groups, "spot_book": spot,
-            "cash_dollars": m["cash"], "worth_dollars": m["worth"],
-            "platform_cash": platform_cash}
+            "cash_dollars": m["cash"], "worth_dollars": m["worth"]}
 
 
 def _caps(farm):
@@ -513,50 +494,20 @@ def _score(intent, factor=1.0):
             / intent["capacity_dollars"] * factor)
 
 
-def _sizing_money(value):
-    """A sizing-record number in plain money words, or '?' when
-    the record does not carry it -- never an invented figure."""
-    try:
-        return "%.4f" % float(value)
-    except (TypeError, ValueError):
-        return "?"
-
-
 def plan_allocations(assessed, context):
     """One cross-lane cycle, pure. Best first, meaningful or $0,
-    no fixed pots, no first-come, no daily-loss stop.
-
-    An intent carrying a sizing dict (sizing.py) is allocated by
-    that worker's verdict: its dollars are its own capacity,
-    bound only by its OWN platform's cash remaining in this
-    cycle -- the sizing worker already sized it from the
-    family's measured record against that platform's cash, so
-    no proof factor, learning factor or unified-cash bound is
-    applied a second time here (the governor principle: the
-    worker that measured the record decides the size; a fixed
-    factor stacked on top is how the old path both blew up one
-    pick to a whole platform and shrank the rest to pennies).
-    Sized intents also rank at factor 1.0. Intents without a
-    sizing dict keep every line of the room math below."""
+    no fixed pots, no first-come, no daily-loss stop."""
     caps, book = context["caps"], context["portfolio"]
-
-    def rank_score(a):
-        if not a["ok"]:
-            return -math.inf
-        if a["intent"].get("sizing"):
-            return _score(a["intent"])
-        return _score(a["intent"], a["numbers"].get(
-            "proof_size_factor", 1.0))
-
     ranked = sorted(
         assessed,
-        key=lambda a: (rank_score(a),
+        key=lambda a: (_score(a["intent"], a["numbers"].get(
+                           "proof_size_factor", 1.0))
+                       if a["ok"] else -math.inf,
                        a["numbers"].get(
                            "expected_dollars_per_day_at_capacity")
                        or 0.0),
         reverse=True)
     cash = book["cash_dollars"] or 0.0
-    platform_cash = dict(book.get("platform_cash") or {})
     groups = dict(book["group_reserved"])
     out = []
     for rank, a in enumerate(ranked, 1):
@@ -568,83 +519,14 @@ def plan_allocations(assessed, context):
             row["reason"] = "$0: " + "; ".join(a["reasons"])
             out.append(row)
             continue
-        row["score"] = _score(intent) if intent.get("sizing") \
-            else _score(intent, a["numbers"].get(
-                "proof_size_factor", 1.0))
+        row["score"] = _score(intent, a["numbers"].get(
+            "proof_size_factor", 1.0))
         if row["score"] <= 0:
             row["reason"] = ("$0: expectancy does not clear its own "
                              "uncertainty")
             out.append(row)
             continue
         group = intent["correlation_group"]
-        sizing = intent.get("sizing")
-        if sizing:
-            # Sized by the sizing worker: the only bounds left
-            # are the intent's own capacity (the worker's
-            # dollars) and this platform's cash remaining in
-            # the cycle, tracked per platform as sized
-            # allocations land. The venue minimum was already
-            # enforced by the worker, so the dust check below
-            # does not apply to a sized intent.
-            own = float(intent["capacity_dollars"])
-            platform = platform_of_lane(intent.get("lane"))
-            remaining = platform_cash.get(platform)
-            room = {"own_capacity": own,
-                    "cash": float(remaining)
-                    if remaining is not None else 0.0}
-            if not sizing.get("sized"):
-                dollars = 0.0
-            else:
-                dollars = round(max(0.0, min(room.values())), 6)
-            at_capacity = a["numbers"].get(
-                "expected_dollars_per_day_at_capacity") or 0.0
-            per_day = (at_capacity * dollars
-                       / intent["capacity_dollars"]) if dollars \
-                else 0.0
-            fam = sizing.get("family") or {}
-            fam_n = fam.get("n", fam.get("trades"))
-            fam_mu = fam.get("mean", fam.get(
-                "mu", fam.get("expectancy_after_costs")))
-            fam_adj = fam.get("mu_adj", fam.get(
-                "expectancy_lower_bound", fam.get("lower_bound")))
-            bound = ("family record"
-                     if min(room, key=room.get) == "own_capacity"
-                     else "platform cash")
-            row["numbers"] = {
-                "room": room, "sizing": sizing,
-                "judged_edge_bar": a["numbers"].get("judged_edge_bar"),
-                "learning_extra_edge": a["numbers"].get(
-                    "learning_extra_edge"),
-                "learning": a["numbers"].get("learning"),
-                "meaningful_bar_per_day": context["proof_bars"].get(
-                    intent.get("lane")),
-                "minimum_allocation":
-                caps["risk_min_allocation_dollars"]}
-            if not sizing.get("sized"):
-                row["reason"] = "$0: " + (
-                    sizing.get("reason")
-                    or "the sizing worker stood this family down "
-                    "on its measured record")
-            else:
-                row.update(
-                    dollars=dollars,
-                    expected_dollars_per_day=round(per_day, 6),
-                    reason="$%.2f: sized by the %s family record "
-                    "(n=%s, expectancy $%s a dollar after fees, "
-                    "lower bound $%s), bound by %s"
-                    % (dollars, intent.get("variant_id") or "?",
-                       fam_n if fam_n is not None else "?",
-                       _sizing_money(fam_mu),
-                       _sizing_money(fam_adj), bound))
-            if dollars:
-                cash -= dollars
-                if platform is not None:
-                    platform_cash[platform] = round(
-                        (platform_cash.get(platform) or 0.0)
-                        - dollars, 6)
-                groups[group] = groups.get(group, 0.0) + dollars
-            out.append(row)
-            continue
         already = max(0.0, groups.get(group, 0.0))
         own = float(intent["capacity_dollars"])
         shared_factor = own / (own + already) if already and own else 1.0

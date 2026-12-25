@@ -55,23 +55,6 @@ class Chain(unittest.TestCase):
         qualify_test_strategies(self.farm)  # test proof fixture
         self.p.save_settings({k: str(v) for k, v in LIMITS.items()})
         self.p.set_enabled(True); self.now = time.time()
-        # v2.4.8: Kalshi picks are sized by the sizing worker
-        # from the family's own measured record (sizing.py); a
-        # family with no record stands down at $0.  These chain
-        # tests exercise the chain downstream of a sized pick,
-        # so the fixture seeds the record the worker reads --
-        # settled picks under each rule at +$0.50 a dollar
-        # after fees, a proven-positive measured record, in
-        # this throwaway database only.
-        for rule in ("Rule", "Other"):
-            for i in range(20):
-                self.farm.ex(
-                    "INSERT INTO dynamic_picks(created,lane,"
-                    "symbol,rule,side,state,dollars,pnl) VALUES"
-                    "(?,?,?,?,?,?,?,?)",
-                    (self.now - 100000 + i, "kalshi",
-                     "SEED-%s" % rule, rule, "yes", "settled",
-                     10.0, 5.0))
     def test_full_chain_persisted_and_restart(self):
         rows = self.p.evaluate([cand()], self.now)
         self.assertGreater(rows[0]["dollars"], 0)
@@ -83,11 +66,9 @@ class Chain(unittest.TestCase):
                      "Portfolio", "Exit Manager"):
             self.assertIn(name, ROLES)
         sizing = next(r for r in roles if r["role"] == "Sizing/Allocator")
-        self.assertIn("sizing worker", sizing["reason"])
+        self.assertIn("Half Kelly", sizing["reason"])
         again = Farm(self.dir)
-        # The chain's own pick, beside the seeded family record.
-        self.assertEqual(len([r for r in again.trading.picks.picks()
-                              if r["symbol"] == "W1"]), 1)
+        self.assertEqual(len(again.trading.picks.picks()), 1)
     def test_each_gate_vetoes(self):
         cases = [
             dict(age_seconds=999), dict(scanner_ok=False),

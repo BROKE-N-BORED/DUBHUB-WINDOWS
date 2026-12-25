@@ -257,19 +257,6 @@ class SlowNetwork:
         if "id=" in query:
             return []
         limit = int(query.get("limit", ["100"])[0])
-        if "/keyset" in url:
-            # Keyset shape (v2.4.6): the cursor is the position it
-            # names, the page carries the next one until the list
-            # of 100 is used up.
-            pos = int(query.get("after_cursor", ["0"])[0])
-            count = max(0, min(limit, 100 - pos))
-            if 0.13 * count > 12.0:
-                raise urllib.error.URLError("timed out")
-            self.wall[0] += 0.13 * count
-            nxt = pos + count
-            return {"markets": [market(str(pos + i + 1))
-                                for i in range(count)],
-                    "next_cursor": str(nxt) if nxt < 100 else None}
         offset = int(query.get("offset", ["0"])[0])
         count = max(0, min(limit, 100 - offset))
         if 0.13 * count > 12.0:
@@ -307,12 +294,11 @@ class TestSlowProfileCycle(unittest.TestCase):
         result = lane.poll_cycle(now=NOW, deadline_ts=NOW + 42.0)
         self.assertTrue(result["ok"], result["text"])
         self.assertEqual(result["markets"], 100)
-        # Two pages carried the breadth the one page used to:
-        # the second keyset page resumes at cursor 81.
-        pages = [u for u in net.calls if "/markets/keyset" in u]
-        self.assertGreaterEqual(len(pages), 2)
-        self.assertTrue(any("after_cursor=81" in u
-                            for u in net.calls))
+        # Two pages carried the breadth the one page used to.
+        pages = [u for u in net.calls if "offset=" in u
+                 or ("limit=81" in u and "/markets" in u)]
+        self.assertGreaterEqual(len(pages), 1)
+        self.assertTrue(any("offset=81" in u for u in net.calls))
         # The cycle itself is on record, with its window.
         cycle = farm.one(
             "SELECT * FROM polymarket_cycles ORDER BY id DESC")

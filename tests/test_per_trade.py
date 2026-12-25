@@ -47,34 +47,6 @@ class Case(unittest.TestCase):
         self.farm.trading.setup_evidence = lambda: {
             "Careful Learner": {"trades": trades("A")},
             "Balanced Tester": {"trades": trades("B")}}
-        # v2.4.8: Kalshi picks are sized by the sizing worker
-        # from the family's own measured record (sizing.py); a
-        # family with no record stands down at $0.  These tests
-        # exercise the chain downstream of a sized pick, so the
-        # fixture seeds the record the worker reads -- a per-$
-        # proof record for the Dynamic swarm family, positive
-        # with a positive lower bound -- and the Kalshi
-        # platform's own starting cash (the farm's one-time
-        # platform migration ran before these typed limits were
-        # saved, so pin it directly, as test_paper_money does).
-        from agent_farm.control import record_proof
-        record_proof(self.farm, MAIN_RULE, 200, 0.05, 0.02, 5.0,
-                     data_snapshot_id="test-snapshot",
-                     fee_schedule_version="test-fee-v1",
-                     notes="per-$ sizing fixture: returns per "
-                     "$1 staked after fees",
-                     now=self.now)
-        from agent_farm.money import PLATFORMS
-        self.farm.ex("CREATE TABLE IF NOT EXISTS "
-                     "platform_accounts(platform TEXT PRIMARY "
-                     "KEY, start REAL NOT NULL, ts REAL NOT NULL)")
-        for p in PLATFORMS:
-            self.farm.ex(
-                "INSERT INTO platform_accounts(platform,start,"
-                "ts) VALUES(?,?,?) ON CONFLICT(platform) DO "
-                "UPDATE SET start=excluded.start",
-                (p, 1000.0 if p in ("kalshi", "coins") else 0.0,
-                 self.now))
 
     def window(self, ticker="W1", close=None, duration=900, **kw):
         close = self.now + 600 if close is None else close
@@ -236,19 +208,9 @@ class SameBook(Case):
         self.assertEqual((c["asset"], c["timeframe"], c["group_key"],
                           c["evidence_n"], c["speed"]),
                          ("ETH", "1h", "kalshi-eth-yes", 0, "fast"))
-        # Evidence 0 on the lane's own record -- but this
-        # price sits in the packets' proven-negative Kalshi
-        # band (0.50-0.60 measured prices overstating the win
-        # rate), and since v2.4.5 the packet correction
-        # reaches the picker even with an empty own record:
-        # the 70% model chance arrives corrected to 66.3%,
-        # its after-fee edge is gone, and no pick opens.
-        # (Before the fix the correction was discarded on an
-        # empty own record and this opened at reduced size;
-        # see tests/test_family_stand_down.py.)
-        self.assertAlmostEqual(c["calibrated_prob"], 0.662858,
-                               places=5)
-        self.assertEqual(len(out["picks"]), 0)
+        # Evidence 0: reduced paper size, not a ban.
+        self.assertEqual(len(out["picks"]), 1)
+        self.assertGreater(out["picks"][0]["dollars"], 0)
         self.assertIsNone(c["shadow_only"])
         self.assertIn("Unproven", c["evidence_note"])
         day = self.p.kalshi_candidate(
