@@ -1,4 +1,4 @@
-DUBHUB for Windows v2.4.13
+DUBHUB for Windows v2.4.14
 
 One coordinator with a hive under it, on your own Windows computer. It checks Kalshi, coins, Polymarket and price gaps by itself, tests trades with fake money, records and grades everything, and does real file work you give it.
 
@@ -6,13 +6,18 @@ Paper by default. Real-money mode is built in and stays off until it is delibera
 
 ## Install
 
-Download DUBHUB-Setup-v2.4.13.exe and double-click it. No terminal. It installs the program, its icon, and the background watcher setup (the watcher starts turned off — the Settings switch turns it on). Then open DUBHUB from the Start menu or the desktop shortcut. Your existing paper accounts and records carry over.
+Download DUBHUB-Setup-v2.4.14.exe and double-click it. No terminal. It installs the program, its icon, and the background watcher setup (the watcher starts turned off — the Settings switch turns it on). Then open DUBHUB from the Start menu or the desktop shortcut. Your existing paper accounts and records carry over.
 
-Installer SHA-256: ef13d346a284170958230c6ed7ed52284a7ecde10c836262c7a97f15424b8532
+Installer SHA-256: a96b09e0fbc9776414ef15199996dd5e47ccaa4f8b9cbf1777c06e7f6e5b90f6
 
 ## What's in this version
 
-New in v2.4.13 (the exact same program as the Linux edition) — fetch robustness: one transient network failure no longer ends a whole check on the Kalshi and Polymarket lanes:
+New in v2.4.14 (the exact same program as the Linux edition) — the registered Kalshi lanes are judged by their whole record again:
+- What was wrong, measured on the Linux PC: the T-12m lane evaluated every BTC 15-minute window put in front of it (170 decisions with edges recorded between 2026-12-21 and 2026-12-24) and produced no signal after 2026-12-21 06:33, because the edge analyst had moved the lanes' shared edge bar from 3.9 cents to 16.8 cents that morning and no evaluated window afterwards offered more than 14.7 cents. The move itself was the analyst working as designed; the defect is what it was allowed to see — nothing in the program ever graded a refused shadow decision, so the analyst's record held taken trades only, and a taken-only record seals: once raised, the bar could never come back down, whatever the refused windows went on to do.
+- Two repairs, both in the learning ledger; no analyst criterion, bar, sizing rule or number changed. (1) A refused Kalshi decision is now graded counterfactually once its window's settled result is recorded — the same would-be arithmetic the program already grades Polymarket candidates with, at the decision's own recorded terms. Unsettled windows and no-model decisions stay ungraded; no grade is invented. (2) The ledger stamps each decision with the bar recorded on the decision itself — the analyst's value in force when it judged — instead of the registry's static 3-cent parameter.
+- Replaying the analyst's unchanged computation over the completed record (all 749 refusals graded, 100% covered by a settled window): the record totals best at a 4.1-cent bar, +2.1991 per contract over 180 admitted, against +1.6146 over 5 admitted at the current 16.8 cents — so at its next review the analyst will set the bar where the completed record indicates; this build does not set it. The honest counterweight, measured the same way: the refused windows since 2026-12-21 would have LOST in total at the registered 3-cent bar, and the completed record at exactly 3.0 cents totals -3.6743 over 265 admitted. Unsealing the evidence path is not a claim the strategy is good; it restores the forward paper test the lane exists to run. T-12m's size stays governed by its per-$ proof record (v2.4.12) and T-10m still stands down in sizing on its own record.
+
+New in v2.4.13 — fetch robustness: one transient network failure no longer ends a whole check on the Kalshi and Polymarket lanes:
 - Measured on the program's own record for 2026-12-24: the longer Kalshi lane's single markets page is about 596 KB and failed 10 of 278 completed attempts that day; Polymarket's discovery pages failed 23 of 122. The network path itself was flaky — no build can repair that. What the build owned was the amplification: one attempt per check, no retry, and on the Kalshi path no whole-request budget at all.
 - The Kalshi getter now reads its body in chunks against a hard 30-second whole-request budget (the socket inactivity bound stays 15 seconds), and a body ending short of its stated length is raised as the incomplete-read error it is.
 - A transient transport failure — a reset, a read timeout, a reply cut short — is retried inside the call, at most 3 attempts in all, on both lanes. Every attempt is counted in the same persisted budget as any other request, and a retry starts only when that machinery grants it. A 429 is never retried (it opens the timed pause at once, as before), an HTTP answer is never retried, and a budget refusal is never retried.

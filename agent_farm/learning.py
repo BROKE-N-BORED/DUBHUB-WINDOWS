@@ -357,10 +357,45 @@ def _book_spread(numbers):
     return _num(numbers.get("taker_buffer_fraction"))
 
 
+def _refused_kalshi_grade(row, side, best, results):
+    """The would-be per-contract outcome of a refused Kalshi
+    shadow decision, graded once its window's settled result is
+    recorded: (1 if the decision's best side won else 0) less the
+    decision ask less the exact taker fee on one contract -- the
+    counterfactual arithmetic this module grades Polymarket
+    candidates with, at the decision's own recorded terms. None
+    while the window is unsettled or the decision carried no
+    usable ask: no grade is invented."""
+    if side not in ("yes", "no"):
+        return None
+    ask = _num(best.get("ask"))
+    if ask is None or not 0 < ask < 1:
+        return None
+    result = results.get(row["symbol"])
+    if result not in ("yes", "no"):
+        return None
+    from .trading import taker_fee
+    return round((1.0 if result == side else 0.0) - ask
+                 - taker_fee(1, ask), 6)
+
+
 def _shadow_rows(farm, registry):
     """Decisions first, picks over them: a judged window with a
     pick is one outcome, not two."""
     out = {}
+    # Settled Kalshi window results by ticker, read once per
+    # sync, for grading the registered lanes' refused decisions
+    # (see _refused_kalshi_grade). A window with no recorded
+    # result yet grades nothing. Before this grading existed the
+    # refused rows reached the ledger with pnl None forever, so
+    # the edge analyst's registered record held taken trades
+    # only and its bar, once raised, could never be revised by
+    # the refusals it caused -- the lane sealed itself shut.
+    results = {}
+    if _exists(farm, "kalshi_windows"):
+        results = {r["ticker"]: r["result"] for r in _rows(
+            farm, "SELECT ticker, result FROM kalshi_windows "
+                  "WHERE result IN ('yes','no')")}
     for r in _rows(farm, "SELECT * FROM shadow_decisions"):
         n = _json(r.get("numbers"))
         reg = registry.get(r["variant_id"]) or {}
@@ -374,6 +409,13 @@ def _shadow_rows(farm, registry):
         kind = {"shadow_pick": "pending", "no_edge": "no_edge",
                 "no_model": "no_model"}.get(verdict, "refused")
         market = "%s|%s" % (r["symbol"], _stamp(r["decision_key"]))
+        # The bar recorded on the decision itself is the bar that
+        # judged it (the edge analyst's value in force at the
+        # time), so the analyst's refusal filter reads the bar's
+        # own refusals; the registry's registered parameter is
+        # only the fallback for decisions recorded before the bar
+        # was stamped on them.
+        bar_then = _num(n.get("edge_bar"))
         base = {
             "outcome_key": "%s|%s" % (r["variant_id"], market),
             "variant_id": r["variant_id"], "lane": lane,
@@ -386,11 +428,16 @@ def _shadow_rows(farm, registry):
             "spread": _book_spread(n),
             "seconds_left": _num(n.get("seconds_left")),
             "model_prob": _num(best.get("chance")),
-            "base_edge_bar": reg.get("_base_edge_bar"),
+            "base_edge_bar": (bar_then if bar_then is not None
+                              else reg.get("_base_edge_bar")),
             "refusal_reason": (n.get("model_why") or verdict)
             if kind != "pending" else "",
             "features": json.dumps(n, default=str),
             "record_ids": json.dumps({"shadow_decision": market})}
+        if kind == "no_edge" and lane == "kalshi":
+            would = _refused_kalshi_grade(r, side, best, results)
+            if would is not None:
+                base["pnl"] = would
         feats = {"price": base["price"], "edge": base["edge"],
                  "vol": base["vol"], "spread": base["spread"],
                  "seconds_left": base["seconds_left"],
