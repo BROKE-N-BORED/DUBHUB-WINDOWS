@@ -1,4 +1,4 @@
-DUBHUB for Windows v2.4.12
+DUBHUB for Windows v2.4.13
 
 One coordinator with a hive under it, on your own Windows computer. It checks Kalshi, coins, Polymarket and price gaps by itself, tests trades with fake money, records and grades everything, and does real file work you give it.
 
@@ -6,13 +6,19 @@ Paper by default. Real-money mode is built in and stays off until it is delibera
 
 ## Install
 
-Download DUBHUB-Setup-v2.4.12.exe and double-click it. No terminal. It installs the program, its icon, and the background watcher setup (the watcher starts turned off — the Settings switch turns it on). Then open DUBHUB from the Start menu or the desktop shortcut. Your existing paper accounts and records carry over.
+Download DUBHUB-Setup-v2.4.13.exe and double-click it. No terminal. It installs the program, its icon, and the background watcher setup (the watcher starts turned off — the Settings switch turns it on). Then open DUBHUB from the Start menu or the desktop shortcut. Your existing paper accounts and records carry over.
 
-Installer SHA-256: ac96c8552c7be383f8b0800e100749be28a49bcd1f8551893c8fdac212f3f89a
+Installer SHA-256: ef13d346a284170958230c6ed7ed52284a7ecde10c836262c7a97f15424b8532
 
 ## What's in this version
 
-New in v2.4.12 (the exact same program as the Linux edition) — the binary lanes can earn their way back in:
+New in v2.4.13 (the exact same program as the Linux edition) — fetch robustness: one transient network failure no longer ends a whole check on the Kalshi and Polymarket lanes:
+- Measured on the program's own record for 2026-12-24: the longer Kalshi lane's single markets page is about 596 KB and failed 10 of 278 completed attempts that day; Polymarket's discovery pages failed 23 of 122. The network path itself was flaky — no build can repair that. What the build owned was the amplification: one attempt per check, no retry, and on the Kalshi path no whole-request budget at all.
+- The Kalshi getter now reads its body in chunks against a hard 30-second whole-request budget (the socket inactivity bound stays 15 seconds), and a body ending short of its stated length is raised as the incomplete-read error it is.
+- A transient transport failure — a reset, a read timeout, a reply cut short — is retried inside the call, at most 3 attempts in all, on both lanes. Every attempt is counted in the same persisted budget as any other request, and a retry starts only when that machinery grants it. A 429 is never retried (it opens the timed pause at once, as before), an HTTP answer is never retried, and a budget refusal is never retried.
+- Incomplete reads are now classified as the transient network failures they are in all three fetch handlers, so the failure is recorded on its ledger row with its cause instead of escaping raw and leaving the row "attempted" forever. No trading logic, sizing, governor, strategy or money code touched.
+
+New in v2.4.12 — the binary lanes can earn their way back in:
 - The sizing worker's family record let a family's settled live record govern whenever any live sample existed, so a family whose record's lower bound sat at or below zero stood down, placed nothing, and its record could never change — a permanent $0 by construction. The escape hatch was dead twice over: the per-dollar proof branch fired only for a family with no live samples at all, and the marker a proof record needs was written by no writer in the program. Both halves are fixed: the proof book now has its per-dollar writer (a genuine replay or live-forward test recorded as the per-dollar sample it actually measured, with the bound computed by the sizing worker's own estimator), and the hand-off now works — while a family's live bound is not positive, a per-dollar proof record with a positive lower bound governs at proof size so the family rebuilds a live record; the live record takes over again the moment its own bound turns positive. No edge is invented: a family with no positive per-dollar proof record stands down exactly as before, and on the current book that is still every binary family.
 
 Carried in from v2.4.10 and v2.4.11 (no standalone Windows builds of those two; their changes live inside this one):

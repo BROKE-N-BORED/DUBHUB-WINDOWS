@@ -19,6 +19,7 @@ from .platform_layer import lock_handle, unlock_handle
 import bisect
 import contextlib
 import hashlib
+import http.client
 import inspect
 import json
 import math
@@ -154,6 +155,22 @@ KALSHI_HOST = "external-api.kalshi.com"
 KALSHI_INTERVAL = 5.0
 KALSHI_COOLDOWNS = (300, 900, 1800, 3600)  # 5, 15, 30, then 60 minutes
 KALSHI_JITTER = 60
+# One call through the getter may make this many network attempts
+# when the failure is a transient transport error (a reset, a
+# read timeout, a reply cut short). Every attempt is counted in
+# the same persisted budget before the network is touched, and
+# the budget's own refusal ends the call -- so a retry can never
+# spend room the budget did not grant, and a 429 is never
+# retried at all (it opens the timed pause below instead). The
+# count comes from XP's record (2026-12-24): the longer lane's
+# page failed 10 of 278 completed attempts that day while the
+# machine sat idle, and with one attempt per check each
+# transient hit cost the lane a whole due cycle (~10 minutes
+# between attempts observed); three attempts at that failure
+# rate leave a check failing well under one time in a hundred,
+# and the attempts fit the lanes' existing caps (the longer
+# lane's is 5 starts per 45 seconds).
+KALSHI_GET_ATTEMPTS = 3
 # One hard budget for every Kalshi network attempt in DUBHUB --
 # main, pending/open, 5-minute, longer, settled, history, manual
 # downloads and swarm jobs, across lanes and processes sharing the
@@ -402,12 +419,61 @@ def fnum(value):
         return None
 
 
-def http_get_json(url, timeout=15):
+def http_get_json(url, timeout=30):
+    """One public JSON GET whose timeout is the request's WHOLE
+    budget, not just a socket inactivity bound.
+
+    The body is read in chunks against a hard end time -- the
+    shape polymarket.TimedJsonGetter already uses (v2.4.2, on the
+    live XP evidence): a bare urlopen timeout lets a slow-drip
+    body hold a single read() for many minutes, because every
+    drip restarts the inactivity clock, so one stalled page
+    could eat a whole check cycle and still die. A reply that
+    has not finished inside its budget is cut here and fails as
+    a network error; the socket inactivity bound stays 15
+    seconds, as before.
+
+    The default budget is 30 seconds, from XP's own record
+    (2026-12-24): the longer lane's one open-markets page is
+    596,301 bytes for 318 markets (measured), and same-size
+    Polymarket pages on that machine finished healthily in up
+    to 28.4 seconds (p95 13.4 s over 99 pages) -- a 15-second
+    whole budget would cut healthy pages, and anything longer
+    leaves a drip holding the cycle. A body that ends short of
+    its stated Content-Length is raised as IncompleteRead --
+    exactly what the old single read() raised for the same
+    failure, since a chunked read returns short data silently
+    -- so callers keep one failure shape.
+    """
     req = urllib.request.Request(url, headers={
         "User-Agent": "Agent-Farm/1.3 (read-only public data)",
         "Accept": "application/json"})
-    with https_ctx.urlopen(req, timeout=timeout) as r:
-        return json.loads(r.read().decode("utf-8"))
+    started = time.monotonic()
+    end = started + max(0.1, float(timeout))
+    with https_ctx.urlopen(
+            req, timeout=min(float(timeout), 15.0)) as r:
+        headers = getattr(r, "headers", None)
+        expected = headers.get("Content-Length") if headers else None
+        chunks = []
+        while True:
+            if time.monotonic() >= end:
+                raise TimeoutError(
+                    "Reply did not finish inside %.1f seconds; "
+                    "the read was cut so the check can end on "
+                    "time." % float(timeout))
+            chunk = r.read(65536)
+            if not chunk:
+                break
+            chunks.append(chunk)
+    body = b"".join(chunks)
+    if expected is not None:
+        try:
+            want = int(expected)
+        except (TypeError, ValueError):
+            want = None
+        if want is not None and len(body) < want:
+            raise http.client.IncompleteRead(body, want - len(body))
+    return json.loads(body.decode("utf-8"))
 
 
 class PublicDataError(Exception):
@@ -427,8 +493,13 @@ class RateLimitedGetter:
     Kalshi has one persisted, cross-process budget: request starts
     are serialized under a file lock, spaced five seconds apart,
     and counted before the network is touched in rolling minute,
-    ten-minute and hour windows. Retries would count too, so
-    Kalshi gets none. Background lanes cannot spend the reserve
+    ten-minute and hour windows. A transient transport failure
+    (a reset, a read timeout, a reply cut short) is retried
+    inside the call -- KALSHI_GET_ATTEMPTS attempts in all --
+    precisely because retries count too: every attempt is a new
+    counted start that must fit the same budget, and the
+    budget's refusal ends the call. A 429 is never retried (see
+    below). Background lanes cannot spend the reserve
     kept for the main and pending/open checks; a manual download
     waits for background room instead of bursting. Identical
     recent replies are cached in this process (books and open
@@ -746,13 +817,20 @@ class RateLimitedGetter:
                         self._save_state(); self._state_changed()
                         raise self._paused_error() from e
                     except (urllib.error.URLError, TimeoutError,
-                            OSError) as e:
+                            OSError, http.client.HTTPException) as e:
+                        # HTTPException is IncompleteRead's family:
+                        # a reply cut short mid-body. It is a
+                        # transient transport failure like the
+                        # others, so it is recorded and shaped the
+                        # same -- before this it escaped raw, and
+                        # this ledger row stayed "attempted"
+                        # forever (XP, 2026-12-24).
                         self._store("_provider_request_outcome", ledger_id,
                                     "error", str(e))
                         raise PublicDataError(
-                            "Kalshi could not be reached (%s). No retry "
-                            "was made; the next scheduled check tries "
-                            "again inside the same budget." % e) from e
+                            "Kalshi could not be reached (%s). The "
+                            "next scheduled check tries again inside "
+                            "the same budget." % e) from e
                     if self._last_429 and self.wall_clock() \
                             - self._last_429 \
                             >= KALSHI_STREAK_RESET_SECONDS:
@@ -777,7 +855,23 @@ class RateLimitedGetter:
         host = urllib.parse.urlparse(url).netloc
         if host == KALSHI_HOST:
             with self._lock:
-                return self._kalshi_call(url)
+                attempts = 0
+                while True:
+                    attempts += 1
+                    try:
+                        return self._kalshi_call(url)
+                    except PublicDataError as e:
+                        # Only a transient transport failure is
+                        # retried: a 429 pause and the budget's
+                        # own refusal carry their flags and are
+                        # never retried, and an HTTP answer is not
+                        # a PublicDataError at all, so it is never
+                        # caught here. Each attempt re-enters
+                        # _kalshi_call and is counted in the same
+                        # budget before the network is touched.
+                        if e.rate_limited or e.budget \
+                                or attempts >= KALSHI_GET_ATTEMPTS:
+                            raise
         # Every other provider this getter owns (the three BTC feeds
         # and Coinbase closes): paced, ledgered before the network,
         # and never retried inline. A 429 hard-stops only that host,
@@ -824,7 +918,8 @@ class RateLimitedGetter:
                     "far is saved and it resumes where it left off "
                     "after the pause. Other providers keep running."
                     % host, rate_limited=True, resume_ts=until) from e
-            except (urllib.error.URLError, TimeoutError, OSError) as e:
+            except (urllib.error.URLError, TimeoutError, OSError,
+                    http.client.HTTPException) as e:
                 self._store("_provider_request_outcome", ledger_id,
                             "error", str(e))
                 raise PublicDataError(

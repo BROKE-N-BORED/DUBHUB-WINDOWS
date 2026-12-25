@@ -83,6 +83,7 @@ keeper's table lists live in records.py; adding polymarket_snapshots
 there is an integration-slice choice, not done from here.
 """
 from .timeutil import format_time as _local_time, local_datetime
+import http.client
 import json
 import math
 import re
@@ -108,6 +109,19 @@ BOOK = "polymarket-paper"
 # never turn a slow lane into a burst on a shared IP.
 REQUEST_INTERVAL = 2.0
 BUDGETS = ((60, 8), (600, 30), (3600, 120))
+# One get() may make this many network attempts when the failure
+# is a transient transport error (a reset, a timeout, a reply cut
+# short). Every attempt is reserved, paced and ledgered like any
+# other request, and a retry starts only when _reserve's own
+# projection says it fits the check's deadline and budget -- when
+# it does not, that refusal is the answer and ends the call. A
+# 429 or 403 is never retried: it opens the timed pause at once.
+# The count comes from XP's record (2026-12-24): 23 of 122
+# discovery pages failed that day, nearly all resets and stalls
+# on a machine sitting idle, and one failure ended the whole
+# check; three attempts at that rate leave a page failing well
+# under one time in a hundred.
+GET_ATTEMPTS = 3
 COOLDOWNS = (300, 900, 1800, 3600)   # 5, 15, 30, then 60 minutes
 STREAK_RESET_SECONDS = 7200          # two clean hours clear a streak
 POLL_SECONDS = 300
@@ -1161,7 +1175,28 @@ class PolymarketClient:
             pass
 
     def get(self, url, deadline_ts=None):
-        """One paced, ledgered GET. Never retried, whatever happens."""
+        """One paced, ledgered GET, with a bounded retry for a
+        transient transport failure: at most GET_ATTEMPTS
+        attempts, each reserved, paced and ledgered like any
+        other request, and each started only when the reserve
+        projection says it fits this check's deadline and budget
+        (a refusal ends the call, as any refusal does). A 429 or
+        403 is never retried -- it opens the timed pause at
+        once -- and neither is the budget's own refusal."""
+        attempts = 0
+        while True:
+            attempts += 1
+            try:
+                return self._get_once(url, deadline_ts)
+            except PublicDataError as e:
+                if e.rate_limited or e.budget \
+                        or attempts >= GET_ATTEMPTS:
+                    raise
+
+    def _get_once(self, url, deadline_ts=None):
+        """One paced, ledgered GET attempt. The retry rule lives
+        in get() above; this is a single attempt, never retried
+        here."""
         with self._lock:
             ledger_id, start = self._reserve(url, deadline_ts)
             delay = start - self.clock()
@@ -1221,12 +1256,18 @@ class PolymarketClient:
                                       rate_limited=True,
                                       resume_ts=until) from e
             except (urllib.error.URLError, TimeoutError, OSError,
-                    ValueError) as e:
+                    ValueError, http.client.HTTPException) as e:
+                # HTTPException is IncompleteRead's family: a
+                # reply cut short mid-body. It is a transient
+                # transport failure like the others -- before
+                # this it escaped get() raw to the cycle, which
+                # recorded it as an unshaped problem (XP,
+                # 2026-12-24).
                 self._outcome(ledger_id, "error", e)
                 raise PublicDataError(
-                    "Polymarket could not be reached (%s). No retry "
-                    "was made; the next scheduled check tries again "
-                    "inside the same budget." % e) from e
+                    "Polymarket could not be reached (%s). The "
+                    "next scheduled check tries again inside the "
+                    "same budget." % e) from e
             else:
                 outcome = "ok"
                 self._outcome(ledger_id, "ok")
@@ -1967,8 +2008,8 @@ class PolymarketLane:
                 else:
                     result["status"] = "error"
                     stopped[0] = fail[1] or (
-                        "Polymarket did not answer. No retry was "
-                        "made; the next scheduled check tries again.")
+                        "Polymarket did not answer; the next "
+                        "scheduled check tries again.")
             result.update(text=stopped[0],
                           paused_until=self.client.paused_until()
                           or None)
