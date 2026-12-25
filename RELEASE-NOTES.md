@@ -1,4 +1,4 @@
-DUBHUB for Windows v2.4.7
+DUBHUB for Windows v2.4.9
 
 One coordinator with a hive under it, on your own Windows computer. It checks Kalshi, coins, Polymarket and price gaps by itself, tests trades with fake money, records and grades everything, and does real file work you give it.
 
@@ -6,13 +6,19 @@ Paper by default. Real-money mode is built in and stays off until it is delibera
 
 ## Install
 
-Download DUBHUB-Setup-v2.4.7.exe and double-click it. No terminal. It installs the program, its icon, and the background watcher setup (the watcher starts turned off — the Settings switch turns it on). Then open DUBHUB from the Start menu or the desktop shortcut. Your existing paper accounts and records carry over.
+Download DUBHUB-Setup-v2.4.9.exe and double-click it. No terminal. It installs the program, its icon, and the background watcher setup (the watcher starts turned off — the Settings switch turns it on). Then open DUBHUB from the Start menu or the desktop shortcut. Your existing paper accounts and records carry over.
 
-Installer SHA-256: 50d0c4d48cd1f1532d2b4c8185d7c18d33305da252ffd8304236e7615d574336
+Installer SHA-256: f894e284b04cb048c77439adb58a9c81c3c94d454625fbed7dd9e4de5eda06d9
 
 ## What's in this version
 
-New in v2.4.7 (the exact same program as the Linux edition) — the fixes from the 2026-12-20 debug/bottleneck audit:
+New in v2.4.9 (the exact same program as the Linux edition) — a documentation-only release:
+- The built-in changelog shipped inside the v2.4.8 package carried a wrong figure in its proof notes: it said the sizing worker's proven-positive fixture record sized $9.31, where the shipped test actually asserts $3.57 (7 contracts) on $94.185 of platform cash. This release corrects that figure. No program code changed from v2.4.8 — only the version strings and this changelog correction.
+
+Carried in from v2.4.8 (there was no standalone Windows v2.4.8 build; its changes live inside this one):
+- One sizing worker now decides the size of every binary pick, and the three old sizing routes are gone from the live paths. The worker sizes from the family's own measured record and nothing else — the settled per-dollar returns after fees, trusted only up to the record's own lower bound. A stand-down is a sizing outcome, not a gate: where a family's measured record earns no size, the pick is refused with the record's numbers written on it. Every sized or refused pick carries the full sizing record on it.
+
+New in v2.4.7 — the fixes from the 2026-12-20 debug/bottleneck audit:
 - Gate collapse repaired: learned edge settings on the Linux PC had run to a one-point ATR band, 0.0 spread ceilings, a $244M coin volume floor and a $31k Polymarket liquidity floor — gates so tight nothing could pass. Sane bounds now bind every read and every set of those learned values, and stored values are repaired on first read.
 - Learning dead ends opened: the learning adjustment could never qualify capital (hard-coded off) and the picks consecutive-loss brake was computed and then hard-coded off. Both now work as designed.
 - Polymarket HTTP errors are diagnosable from the program's own logs: a non-429/403 error was logged as a bare status, so the HTTP 422 loop could not be diagnosed. The endpoint, status and a bounded response-body snippet are now recorded.

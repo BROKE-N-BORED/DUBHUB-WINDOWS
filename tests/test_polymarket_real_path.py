@@ -36,6 +36,30 @@ class RealPath(Case):
                      "lane='polymarket'")
         self.farm.ex("DELETE FROM base_rates WHERE "
                      "lane='polymarket'")
+        # v2.4.8: the lane sizes through the sizing worker from
+        # the GBM family's own measured record (sizing.py); with
+        # no record the lane stands down and no pick reaches the
+        # crew these tests prove.  Seed the per-$ proof record
+        # the worker reads (positive, positive lower bound) and
+        # the Polymarket platform's own starting cash, in this
+        # throwaway database only.
+        from agent_farm.control import record_proof
+        record_proof(self.farm, pm.PAPER_VARIANT, 200, 0.15,
+                     0.10, 5.0, data_snapshot_id="test-snapshot",
+                     fee_schedule_version=pm.FEE_VERSION,
+                     notes="per-$ sizing fixture: returns per "
+                     "$1 staked after fees",
+                     now=NOW)
+        from agent_farm.money import PLATFORMS
+        self.farm.ex("CREATE TABLE IF NOT EXISTS "
+                     "platform_accounts(platform TEXT PRIMARY "
+                     "KEY, start REAL NOT NULL, ts REAL NOT NULL)")
+        for p in PLATFORMS:
+            self.farm.ex(
+                "INSERT INTO platform_accounts(platform,start,"
+                "ts) VALUES(?,?,?) ON CONFLICT(platform) DO "
+                "UPDATE SET start=excluded.start",
+                (p, 1000.0 if p == "polymarket" else 0.0, NOW))
 
     def test_crew_gates_plan_and_keeper_on_a_new_pick(self):
         out = self.cycle(NOW)

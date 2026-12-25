@@ -15,6 +15,27 @@ from test_paper_money import Case
 
 
 class RealPath(Case):
+    def setUp(self):
+        super().setUp()
+        # v2.4.8: the shadow-Kalshi paper size comes from the
+        # sizing worker, from the variant family's own measured
+        # record (sizing.py); with no record the worker stands
+        # the family down and no paper pick reaches the crew
+        # these tests prove.  Seed the per-$ proof records the
+        # worker reads for both timing variants (positive,
+        # positive lower bound) and the Kalshi platform's own
+        # cash, throwaway database only.
+        from test_paper_money import pin_platform
+        from agent_farm.control import record_proof
+        pin_platform(self.farm, "kalshi")
+        for variant in (shadow.KALSHI_T12, shadow.KALSHI_T10):
+            record_proof(self.farm, variant, 200, 0.05, 0.02,
+                         5.0, data_snapshot_id="test-snapshot",
+                         fee_schedule_version="test-fee-v1",
+                         notes="per-$ sizing fixture: returns "
+                         "per $1 staked after fees",
+                         now=1_800_000_000.0)
+
     def _cycle_pick(self):
         self.farm.set_setting("dyn_dynamic_bounds", "1")
         now, close = 1_797_400_000.0, 1_797_400_600.0

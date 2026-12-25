@@ -214,6 +214,31 @@ class Recovery(Case):
 
 class Hierarchy(Case):
     def test_small_trade_own_keeper_complete_ordered_main_indexes(self):
+        # v2.4.8: Kalshi picks are sized by the sizing worker
+        # from the family's own measured record (sizing.py); a
+        # family with no record stands down at $0.  Seed the
+        # per-$ proof record the worker reads for the "Rule"
+        # family (a proof record, not settled picks, so the
+        # keeper index counts below still see exactly one
+        # pick) and the Kalshi platform's own cash, throwaway
+        # database only.
+        from agent_farm.control import record_proof
+        record_proof(self.farm, "Rule", 200, 0.05, 0.02, 5.0,
+                     data_snapshot_id="test-snapshot",
+                     fee_schedule_version="test-fee-v1",
+                     notes="per-$ sizing fixture: returns per "
+                     "$1 staked after fees", now=self.now)
+        from agent_farm.money import PLATFORMS
+        self.farm.ex("CREATE TABLE IF NOT EXISTS "
+                     "platform_accounts(platform TEXT PRIMARY "
+                     "KEY, start REAL NOT NULL, ts REAL NOT NULL)")
+        for plat in PLATFORMS:
+            self.farm.ex(
+                "INSERT INTO platform_accounts(platform,start,"
+                "ts) VALUES(?,?,?) ON CONFLICT(platform) DO "
+                "UPDATE SET start=excluded.start",
+                (plat, 1000.0 if plat == "kalshi" else 0.0,
+                 self.now))
         rows = self.p.evaluate([cand(liquidity=120)], self.now)
         pid = rows[0]["id"]
         self.assertGreater(rows[0]["dollars"], 0)

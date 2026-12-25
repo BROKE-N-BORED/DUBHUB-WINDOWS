@@ -213,6 +213,28 @@ class TestKalshi(Case):
         # Name kept for history; 2026-12-17 removed the invented
         # final-day gate, so a good open days-long market is judged
         # now under every real gate instead of refused for its clock.
+        # v2.4.8: sizing comes from the sizing worker, which sizes
+        # from the family's own measured record -- a family with no
+        # record stands down by design, so this timing test seeds
+        # the record it judges under (a started Kalshi platform
+        # account and 30 settled Dynamic swarm picks at +$0.40 a
+        # dollar after fees, no spread, so the record's lower bound
+        # is +$0.40) instead of relying on the old record-free
+        # Kelly stack this test used to pass through.
+        from agent_farm import money as _money
+        _money._ensure_platform_accounts(self.farm.db)
+        self.farm.ex(
+            "INSERT INTO platform_accounts(platform,start,ts) "
+            "VALUES('kalshi',1000.0,?)", (NOW,))
+        for i in range(30):
+            self.farm.ex(
+                "INSERT INTO dynamic_picks(created,lane,symbol,"
+                "rule,side,state,price,filled,avg_price,fee,"
+                "dollars,pnl,outcome_ts) VALUES(?,?,?,?,?,?,?,?,?,"
+                "?,?,?,?)",
+                (NOW - 90000 + i, "kalshi", "SEED", "Dynamic swarm",
+                 "yes", "settled", 0.5, 2.0, 0.5, 0.0, 1.0, 0.40,
+                 NOW - 80000 + i))
         far = self.candidate("FAR", NOW + 2 * 86400, 7 * 86400)
         self.assertIsNone(far["timing_error"])
         rows = self.p.evaluate([far], NOW)

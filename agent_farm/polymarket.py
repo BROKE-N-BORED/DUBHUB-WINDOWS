@@ -2636,7 +2636,7 @@ class PolymarketLane:
         ask, depth = asks[0]
         # Band calibration: the graded record in this chance's own
         # probability band corrects the model probability itself
-        # before edge, Kelly and expectancy are figured -- learning
+        # before edge, sizing and expectancy are figured -- learning
         # is not only a bar or a size any more.  No graded record
         # leaves the raw number standing, and says so on the pick.
         try:
@@ -2683,40 +2683,56 @@ class PolymarketLane:
                 why += " Packet counter: " \
                     + (counter.get("plain") or "")
             return None, why
-        fee_share = (row["fee_rate"] or 0.0) * ask * (1.0 - ask)
-        cost = ask + fee_share
-        allowance = float(self._picks().effective_limits()
-                          .get("allowance") or 0.0)
-        kelly = max(0.0, (prob_used - cost) / (1.0 - cost))
-        # Sizing governor (governor.py): this lane's Kelly
-        # fraction is earned by its own graded record -- 0.10 of
-        # full Kelly while its chances are unproven against the
-        # market price, up to 0.25 as they prove out -- times its
-        # drawdown multiplier; a paused lane (cooldown or lockout)
-        # places nothing.  Replaces the flat half Kelly this lane
-        # used before, which fed on the same unproven chances at
-        # five times the unproven fraction.
+        # Sizing comes from the sizing worker (sizing.py), the
+        # one authority for binary pick sizes: it sizes this
+        # pick from the GBM family's own measured record -- its
+        # settled per-dollar returns, shrunk by that record's
+        # own sample size and spread -- against THIS platform's
+        # cash, never the unified allowance.  That is the
+        # governor principle (allocation.py's voice): the worker
+        # that measured the record decides the size, and no
+        # fraction, multiplier or fixed factor of anyone else's
+        # invention is stacked on top.  A family whose measured
+        # record earns no size stands down here, with the
+        # worker's numbers as the refusal.  The governor's
+        # blocked verdict below stays exactly as it was: it is
+        # a protection (cooldown / lockout), not a size.  The
+        # packet counter's size_factor no longer multiplies
+        # anything -- packet evidence reaches size through the
+        # family record its grading helped build, and its
+        # extra_demand on the edge bar above still applies.
         gov = self._governor(now)
         if gov and gov.get("blocked"):
             return None, ("the sizing governor has this lane "
                           "paused -- %s" % (gov.get("reason") or
                                              "protection"))
-        gov_fraction = gov["fraction"] if gov else 0.10
-        gov_multiplier = gov["multiplier"] if gov else 1.0
-        target = gov_fraction * kelly * allowance * gov_multiplier
-        if counter.get("size_factor") is not None \
-                and float(counter["size_factor"]) < 1:
-            # The proven packet counter shrinks this cell's
-            # size to the share of the price its record
-            # justifies (packet_learning.py).
-            target *= float(counter["size_factor"])
-        qty = int(min(depth, target / cost)) if cost else 0
+        fee_per_unit = taker_fee(1, ask, row["fee_rate"],
+                                 row.get("fee_exponent"))
+        if fee_per_unit is None:
+            return None, "fee schedule unknown, so no trade"
+        from . import money as _money
+        platform_cash = _money.cash_available(self.farm.db,
+                                              "polymarket")
+        if platform_cash is None:
+            return None, ("the Polymarket platform account is "
+                          "not started, so no trade")
         minimum = int(math.ceil(book.get("min_order_size")
                                 or row.get("min_order_size") or 1))
+        from . import sizing as _sizing
+        sized = _sizing.size_for(
+            self.farm, lane=LANE, family=PAPER_VARIANT,
+            prob=prob_used, price=ask, fee_per_unit=fee_per_unit,
+            platform_cash=platform_cash, min_qty=minimum, now=now)
+        if not sized.get("sized"):
+            return None, (sized.get("reason")
+                          or "the sizing worker stood this family "
+                          "down on its measured record")
+        qty = int(min(depth, int(sized.get("qty") or 0)))
         if qty < minimum:
-            return None, ("only %d whole shares fit the real depth "
-                          "and half-Kelly size, under the %d "
-                          "share minimum" % (qty, minimum))
+            return None, ("the real book's depth cuts the sized "
+                          "%d shares to %d, under the %d share "
+                          "minimum" % (int(sized.get("qty") or 0),
+                                       qty, minimum))
         fee = taker_fee(qty, ask, row["fee_rate"],
                         row.get("fee_exponent"))
         if fee is None:
@@ -2726,14 +2742,11 @@ class PolymarketLane:
             "asset", "kind", "strike", "days", "robust_edge",
             "yes_prob")}
         numbers.update(coin, book_ask=ask, book_depth=depth,
-                       book_spread=spread, half_kelly_dollars=target,
-                       governor_fraction=gov_fraction,
-                       governor_multiplier=gov_multiplier,
-                       governor_skill=(gov or {}).get("skill"),
-                       governor_drawdown=(gov or {}).get("drawdown"),
+                       book_spread=spread,
                        shares=qty, fee=fee, min_order_size=minimum,
                        band_calibration=band,
-                       model_prob_used=prob_used)
+                       model_prob_used=prob_used,
+                       sizing=sized)
         signal_id = self.farm.ex(
             "INSERT INTO polymarket_signals(ts,market_id,variant_id,"
             "state,side,outcome,token_id,question,asset,kind,strike,"
@@ -2772,9 +2785,10 @@ class PolymarketLane:
             fee_exponent=row.get("fee_exponent"), edge=edge,
             base_edge_bar=_edge_bar(self.farm), model_prob=prob_used,
             claimed_fee_dollars=fee, fee_kind="taker",
-            source="polymarket-clob-book",
-            invalidation="the market resolves; sized at full stake, "
-            "there is no stop on a binary",
+            source="polymarket-clob-book", sizing=sized,
+            invalidation="the market resolves; sized by the "
+            "family's measured record, there is no stop on a "
+            "binary",
             exit_plan="settlement automatically, or a full sale into "
             "a 97c-or-better real bid; planned sells never need "
             "approval"), signal_id

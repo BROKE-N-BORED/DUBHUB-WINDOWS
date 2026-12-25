@@ -10,7 +10,7 @@
 !include "MUI2.nsh"
 
 Name "DUBHUB"
-OutFile "..\DUBHUB-Setup-v2.4.7.exe"
+OutFile "..\DUBHUB-Setup-v2.4.9.exe"
 InstallDir "$LOCALAPPDATA\Programs\DUBHUB"
 InstallDirRegKey HKCU "Software\BrokeNBored\DUBHUB" "InstallDir"
 RequestExecutionLevel user
@@ -46,7 +46,7 @@ Section "DUBHUB" SecMain
   WriteRegStr HKCU "Software\Microsoft\Windows\CurrentVersion\Uninstall\DUBHUB" \
     "DisplayName" "DUBHUB"
   WriteRegStr HKCU "Software\Microsoft\Windows\CurrentVersion\Uninstall\DUBHUB" \
-    "DisplayVersion" "2.4.7"
+    "DisplayVersion" "2.4.9"
   WriteRegStr HKCU "Software\Microsoft\Windows\CurrentVersion\Uninstall\DUBHUB" \
     "DisplayIcon" "$INSTDIR\icon.ico"
   WriteRegStr HKCU "Software\Microsoft\Windows\CurrentVersion\Uninstall\DUBHUB" \
