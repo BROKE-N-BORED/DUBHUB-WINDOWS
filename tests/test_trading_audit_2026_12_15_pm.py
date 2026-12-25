@@ -206,9 +206,17 @@ class Engine(Case):
                  cand()["rule"], "yes", json.dumps({"timeframe": "15m"}),
                  self.now - 100 + i))
         learned = self.p._learning(cand(), self.now)
-        self.assertFalse(learned["brake_active"])  # no invented brake
+        # v2.4.7 (audit §3B): the brake was computed then hard-coded
+        # off; it now engages on its own terms -- 3 straight losses
+        # inside the cooldown -- and rests only this lane/length.
+        self.assertTrue(learned["brake_active"])
+        self.assertTrue(learned["brake_error"])
         self.farm.set_setting("dyn_brake_losses", "3")
-        self.assertFalse(self.p._learning(cand(), self.now)["brake_active"])  # learning adjusts, never stops lane
+        self.assertTrue(self.p._learning(cand(), self.now)["brake_active"])
+        # After the cooldown runs out the same streak no longer
+        # brakes: a rest, never a permanent lane stop.
+        self.assertFalse(
+            self.p._learning(cand(), self.now + 10 * 3600)["brake_active"])
 
     def test_settlement_not_approved_and_broken_record_alert(self):
         hive = self.farm.trading

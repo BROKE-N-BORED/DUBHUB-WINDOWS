@@ -1771,7 +1771,18 @@ class PickChain:
         cooldown = spans * tf_seconds
         last = (taken[-1].get("outcome_ts") or taken[-1]["created"]
                 if taken else None)
-        brake_active = False  # learning adjusts this pick; no lane stop
+        # The brake actually engages (v2.4.7, audit §3B): before
+        # this the computed streak/cooldown was discarded and
+        # brake_active was hard-coded False, so the block below
+        # could never execute. It engages exactly on its own
+        # computed terms -- the lane's own consecutive-loss streak
+        # at or over the brake count, while the cooldown (spans of
+        # this pick's own timeframe, counted from the last taken
+        # outcome) has not yet run out. Per lane and length only;
+        # never a daily-loss stop.
+        brake_active = bool(
+            taken and streak >= losses and last is not None
+            and (now - last) < cooldown)
         approved = {"extra_edge": 0.0, "items": []}
         try:
             from .dreaming import approved_learning_adjustments

@@ -331,6 +331,34 @@ CREATE TABLE IF NOT EXISTS polymarket_timing_fit(
 """
 
 
+# Aggregate indexes (v2.4.7, audit §2.6): the candidate-history
+# table had NO index at all, so the edge analyst's collector
+# (ORDER BY ts over the whole table) and every grouped refusal
+# count ran a full scan plus a temp B-tree -- proven with EXPLAIN
+# QUERY PLAN on the 2026-12-18 database copy (23,682 rows there;
+# the live table is far larger). Ensured on every startup like
+# the timing schema, because SCHEMA only runs on a fresh
+# database; the table itself is created lazily, so each statement
+# runs only when the table exists.
+INDEX_SCHEMA = """
+CREATE INDEX IF NOT EXISTS polymarket_candidate_history_ts
+ ON polymarket_candidate_history(ts);
+CREATE INDEX IF NOT EXISTS polymarket_candidate_history_market
+ ON polymarket_candidate_history(market_id, ts);
+"""
+
+
+def _ensure_index_schema(farm):
+    have = farm.db.execute(
+        "SELECT COUNT(*) FROM sqlite_master WHERE type='table' "
+        "AND name='polymarket_candidate_history'").fetchone()[0]
+    if not have:
+        return
+    for statement in INDEX_SCHEMA.split(";"):
+        if statement.strip():
+            farm.db.execute(statement)
+
+
 def _ensure_timing_schema(farm):
     for statement in TIMING_SCHEMA.split(";"):
         if statement.strip():
@@ -356,6 +384,7 @@ def ensure_schema(farm):
                 if statement.strip():
                     farm.db.execute(statement)
         _ensure_timing_schema(farm)
+        _ensure_index_schema(farm)
         farm.db.execute(
             "INSERT OR IGNORE INTO polymarket_state(id) VALUES(1)")
         if not was:
@@ -1156,7 +1185,31 @@ class PolymarketClient:
                     out = self.getter(url)
             except urllib.error.HTTPError as e:
                 outcome = "http_%d" % e.code
-                self._outcome(ledger_id, outcome, e)
+                # Diagnosability (v2.4.7, audit §2.3): a non-429/403
+                # error used to be logged as a bare status code, so
+                # the 2026-12-20 HTTP 422 loop could not be diagnosed
+                # from DUBHUB's own logs at all. Record the endpoint,
+                # the status and a bounded snippet of the venue's
+                # own response body -- on the ledger row (via
+                # _outcome) and on the exception itself, so the
+                # cycle text that reaches the journal carries it.
+                snippet = ""
+                try:
+                    raw_body = e.read()
+                    if raw_body:
+                        snippet = raw_body.decode(
+                            "utf-8", "replace")[:300]
+                except Exception:
+                    snippet = ""
+                detail = ("HTTP %d from %s%s"
+                          % (e.code,
+                             urllib.parse.urlparse(url).netloc,
+                             urllib.parse.urlparse(url).path))
+                if snippet:
+                    detail += ": " + " ".join(snippet.split())
+                e.dubhub_http_detail = detail[:500]
+                self._outcome(ledger_id, outcome,
+                              e.dubhub_http_detail)
                 if e.code not in (429, 403):
                     raise
                 # 429 is a rate limit; 403 here is a block. Both get
@@ -1197,10 +1250,11 @@ class PolymarketClient:
         tag_id is Gamma's own documented filter (the crypto tag,
         resolved once through /tags/slug/crypto and cached), so the
         paper lane sees coin markets instead of only the top-50
-        sports page. offset is Gamma's own pagination, used by the
-        lane to fetch the same discovery breadth in pages sized
-        from the timing record instead of one page that can stall
-        whole.
+        sports page. offset is Gamma's own pagination; since
+        v2.4.6 discovery pages through markets_keyset below, and
+        this plain call remains only for the single crypto-tag
+        page, which is always fetched at offset 0 and never
+        paginates.
         """
         params = {"active": "true", "closed": "false",
                   "limit": max(1, int(limit)), "order": "volume24hr",
@@ -1212,6 +1266,45 @@ class PolymarketClient:
         out = self.get(GAMMA_BASE + "/markets?"
                        + urllib.parse.urlencode(params), deadline_ts)
         return out if isinstance(out, list) else []
+
+    def markets_keyset(self, limit=DEFAULT_MARKET_LIMIT,
+                       deadline_ts=None, cursor=None):
+        """One keyset page of active, open markets, most 24-hour
+        volume first, from Gamma's /markets/keyset endpoint.
+
+        Gamma's plain /markets refuses offset paging past a
+        window: offset=2100 answered HTTP 422 ("offset too large,
+        use /markets/keyset for deeper pagination") -- the error
+        itself names this endpoint. The lane's recorded offset
+        climbed to exactly 2100 on XP (2026-12-20) and every
+        check's first page failed on it forever. Keyset has no
+        such wall. The response shape (verified live 2026-12-20)
+        is {"markets": [...], "next_cursor": "..."}; the NEXT
+        page is requested with that value as the after_cursor
+        parameter (a next_cursor request parameter is silently
+        ignored and returns the first page again). The list is
+        over when a page comes back short or carries no cursor.
+        A stale cursor is a validation error at this boundary
+        (HTTP 422, "invalid cursor"), exactly the class the lane's
+        resumed-page recovery resets from. Returns (markets,
+        next_cursor or None).
+        """
+        params = {"active": "true", "closed": "false",
+                  "limit": max(1, int(limit)), "order": "volume24hr",
+                  "ascending": "false"}
+        if cursor:
+            params["after_cursor"] = str(cursor)
+        out = self.get(GAMMA_BASE + "/markets/keyset?"
+                       + urllib.parse.urlencode(params), deadline_ts)
+        if isinstance(out, list):      # defensive: bare-list shape
+            return out, None
+        if not isinstance(out, dict):
+            return [], None
+        markets = out.get("markets")
+        if not isinstance(markets, list):
+            markets = []
+        nxt = out.get("next_cursor")
+        return markets, (str(nxt) if nxt else None)
 
     def tag_by_slug(self, slug, deadline_ts=None):
         out = self.get(GAMMA_BASE + "/tags/slug/"
@@ -1568,6 +1661,8 @@ class PolymarketLane:
         stopped = [""]      # a rate limit, or the core page failing
         no_more = [False]   # this check's request room is spent
         fail = ["", ""]     # how the last refused/failed call went
+        http_detail = [""]  # endpoint/status/body of the last HTTP
+        # error, carried from the client (v2.4.7, audit §2.3)
         notes = []          # partial trouble, not a dead lane
         cache = {}
 
@@ -1616,6 +1711,8 @@ class PolymarketLane:
                     fail[0], fail[1] = "error", str(e)
                     notes.append(str(e))
             except urllib.error.HTTPError as e:
+                http_detail[0] = (getattr(e, "dubhub_http_detail", "")
+                                  or "HTTP %d" % e.code)
                 return ("http", e.code), False
             return None, False
 
@@ -1683,37 +1780,84 @@ class PolymarketLane:
         page = None
         page_ok = False
         page_size = self._page_size(market_limit)
+        next_cursor = None
         # Persistent discovery position (audit 2026-12-20, carried
-        # into v2.4.4 from the v246 audit build): the scan RESUMES
-        # at the offset recorded by the last check instead of
-        # restarting at the top of the list. Before this, every
-        # check re-fetched the same first pages; on a slow
-        # connection the derived request room ran out at the same
-        # place every cycle, so markets past the first pages were
-        # never scanned at all -- hours of "busy" cycles on XP
-        # that judged the same head of the list forever. The
-        # offset is this lane's own recorded position, not a bar:
+        # into v2.4.4 from the v246 audit build; moved from offset
+        # to keyset in v2.4.6): the scan RESUMES from the cursor
+        # recorded by the last check instead of restarting at the
+        # top of the list. Before the resume existed, every check
+        # re-fetched the same first pages; on a slow connection
+        # the derived request room ran out at the same place every
+        # cycle, so markets past the first pages were never
+        # scanned at all -- hours of "busy" cycles on XP that
+        # judged the same head of the list forever. The position
+        # was an offset then, and Gamma's offset wall deadlocked
+        # it: the recorded offset climbed to exactly 2100, where
+        # /markets answers HTTP 422, and the wrap only fired on an
+        # empty SUCCESSFUL page, never on an error, so every check
+        # failed on its first page forever (XP, 2026-12-20). The
+        # cursor is this lane's own recorded position, not a bar:
         # it advances by exactly what a check collected and wraps
-        # to the top only when a short page proves the list ended.
+        # to the top when a short page or a missing cursor proves
+        # the list ended.
+        start_cursor = self._meta("discovery_cursor") or None
+        # One-time migration: retire the offset position the
+        # pre-keyset lane recorded -- the first keyset check
+        # starts at the top. No other meta is touched, and a
+        # leftover row would be harmless anyway.
         try:
-            start_offset = int(self._meta("discovery_offset") or 0)
-        except (TypeError, ValueError):
-            start_offset = 0
-        if start_offset < 0:
-            start_offset = 0
+            self.farm.ex("DELETE FROM polymarket_meta "
+                         "WHERE key='discovery_offset'")
+        except Exception:
+            pass
+
+        def unpack(raw, ok):
+            """A keyset fetch result -> (markets, next cursor), or
+            (None, None) when the fetch produced no page."""
+            if ok and isinstance(raw, tuple) and len(raw) == 2 \
+                    and isinstance(raw[0], list):
+                return raw[0], raw[1]
+            return None, None
+
         if not care_only:
-            page, page_ok = fetch(lambda: self.client.markets(
-                page_size, deadline_ts, offset=start_offset))
-            if page_ok and isinstance(page, list) and not page \
-                    and start_offset > 0:
-                # The recorded position is past the end of the
-                # list (it shrank, or the last check ended exactly
-                # on the boundary): wrap to the top and fetch that
-                # page as this check's core page instead of
-                # judging nothing.
-                start_offset = 0
-                page, page_ok = fetch(lambda: self.client.markets(
-                    page_size, deadline_ts, offset=0))
+            raw, page_ok = fetch(lambda: self.client.markets_keyset(
+                page_size, deadline_ts, cursor=start_cursor))
+            page, next_cursor = unpack(raw, page_ok)
+            if page is None:
+                page = raw
+            retry_top = False
+            if start_cursor:
+                if isinstance(page, list) and not page:
+                    # The recorded position is past the end of the
+                    # list (it shrank, or the last check ended
+                    # exactly on the boundary): wrap to the top and
+                    # fetch that page as this check's core page
+                    # instead of judging nothing.
+                    retry_top = True
+                elif isinstance(raw, tuple) and len(raw) == 2 \
+                        and raw[0] == "http" \
+                        and isinstance(raw[1], int) \
+                        and 400 <= raw[1] < 500 \
+                        and raw[1] not in (429, 403):
+                    # The venue rejected the resumed position
+                    # itself -- HTTP 422 is Gamma's answer to a
+                    # stale cursor ("invalid cursor"), and it was
+                    # the offset wall's answer too. A recorded
+                    # position can never deadlock the lane again:
+                    # drop it and fetch the top page in this same
+                    # check. A 429 never reaches this branch (the
+                    # client turns it into the timed pause, which
+                    # stands), and network errors keep the behaviour
+                    # they already had.
+                    retry_top = True
+            if retry_top:
+                start_cursor = None
+                raw, page_ok = fetch(
+                    lambda: self.client.markets_keyset(
+                        page_size, deadline_ts, cursor=None))
+                page, next_cursor = unpack(raw, page_ok)
+                if page is None:
+                    page = raw
         # Money already in: every open
         # trade gets its real book on this check when the existing
         # request budget allows, whether or not discovery happens
@@ -1809,6 +1953,11 @@ class PolymarketLane:
                         "Polymarket answered HTTP %s. No retry was "
                         "made; the next scheduled check tries again."
                         % page[1])
+                    if http_detail[0]:
+                        # The venue's own words, so this failure is
+                        # diagnosable from the journal alone.
+                        stopped[0] += " Venue said: " + http_detail[0]
+                        result["http_detail"] = http_detail[0]
                 elif fail[0] == "budget" or no_more[0]:
                     result["status"] = "budget"
                     stopped[0] = fail[1] if fail[0] == "budget" else (
@@ -1828,30 +1977,35 @@ class PolymarketLane:
             return result
         pages = [page]
         # The rest of the discovery breadth, in pages of the
-        # derived size: the first page is the check's core (its
-        # failure failed the check above); later pages are not --
-        # a refusal or error on one is noted by fetch and the
-        # pages already saved still count, so a slow connection
-        # costs breadth, not the whole check.
+        # derived size, following the keyset cursor: the first
+        # page is the check's core (its failure failed the check
+        # above); later pages are not -- a refusal or error on
+        # one is noted by fetch and the pages already saved still
+        # count, so a slow connection costs breadth, not the
+        # whole check.
         collected = len(page)
         while collected < int(market_limit) \
-                and len(page) >= page_size and not stopped[0]:
-            nxt, ok = fetch(lambda: self.client.markets(
-                page_size, deadline_ts,
-                offset=start_offset + collected))
-            if not ok or not isinstance(nxt, list) or not nxt:
+                and len(page) >= page_size and next_cursor \
+                and not stopped[0]:
+            raw, ok = fetch(lambda: self.client.markets_keyset(
+                page_size, deadline_ts, cursor=next_cursor))
+            nxt, following = unpack(raw, ok)
+            if nxt is None or not nxt:
                 break
             pages.append(nxt)
             collected += len(nxt)
             page = nxt
+            next_cursor = following
         # Record where discovery stopped, whatever stopped it --
         # budget, deadline, a short page, or the caller's limit --
-        # so the next check picks up there. A short final page
-        # means the list ended: the next check starts at the top.
+        # so the next check picks up there. A short final page, or
+        # a page with no cursor after it, means the list ended:
+        # the next check starts at the top (an empty stored
+        # cursor reads back as no cursor at all).
         try:
-            self._meta("discovery_offset",
-                       0 if len(page) < page_size
-                       else start_offset + collected)
+            self._meta("discovery_cursor",
+                       "" if len(page) < page_size or not next_cursor
+                       else next_cursor)
         except Exception:
             pass    # a lost position write never loses the check
         if paper["on"] and remaining() >= 2 and not stopped[0]:

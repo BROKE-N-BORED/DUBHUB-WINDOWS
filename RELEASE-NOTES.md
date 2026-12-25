@@ -1,4 +1,4 @@
-DUBHUB for Windows v2.4.5
+DUBHUB for Windows v2.4.7
 
 One coordinator with a hive under it, on your own Windows computer. It checks Kalshi, coins, Polymarket and price gaps by itself, tests trades with fake money, records and grades everything, and does real file work you give it.
 
@@ -6,20 +6,27 @@ Paper by default. Real-money mode is built in and stays off until it is delibera
 
 ## Install
 
-Download DUBHUB-Setup-v2.4.5.exe and double-click it. No terminal. It installs the program, its icon, and the background watcher setup (the watcher starts turned off — the Settings switch turns it on). Then open DUBHUB from the Start menu or the desktop shortcut. Your existing paper accounts and records carry over.
+Download DUBHUB-Setup-v2.4.7.exe and double-click it. No terminal. It installs the program, its icon, and the background watcher setup (the watcher starts turned off — the Settings switch turns it on). Then open DUBHUB from the Start menu or the desktop shortcut. Your existing paper accounts and records carry over.
 
-Installer SHA-256: e885c394b65325efe6ff65c8a488902b0ab1c2dc1d95d8916de6aace9f8f3dfd
+Installer SHA-256: 50d0c4d48cd1f1532d2b4c8185d7c18d33305da252ffd8304236e7615d574336
 
 ## What's in this version
 
-New in v2.4.5 (the exact same program as the Linux edition):
-- The architecture picker's takes now reach the lanes. The picker layer picks only, by design, and records its decisions — but the lane execution step that turns a recorded "take" into a trade was never built, so thousands of recorded takes went nowhere. That step now exists: a worker fired from the coordinator cycle reads every recorded take with no execution row yet and hands each to its platform lane's own existing execution path — Kalshi through its one-market pass, Polymarket through its lane execution, Coins through the same saved-scan judging the lane itself uses. The pick is a candidate, not an order: the lane re-judges it on the current real book, after fees, at the edge analyst's current worker-set bar — the same gates a direct lane pick must pass. Every outcome is recorded, one row per decision: executed (with the pick recorded), refused (with the lane's own reason), or closed (market gone, take stale, or the step failed — the failure is recorded too, never silently dropped). The picker's old hard-coded 1% gross bar is gone; judging is after fees at the analyst's bar, like everything else.
+New in v2.4.7 (the exact same program as the Linux edition) — the fixes from the 2026-12-20 debug/bottleneck audit:
+- Gate collapse repaired: learned edge settings on the Linux PC had run to a one-point ATR band, 0.0 spread ceilings, a $244M coin volume floor and a $31k Polymarket liquidity floor — gates so tight nothing could pass. Sane bounds now bind every read and every set of those learned values, and stored values are repaired on first read.
+- Learning dead ends opened: the learning adjustment could never qualify capital (hard-coded off) and the picks consecutive-loss brake was computed and then hard-coded off. Both now work as designed.
+- Polymarket HTTP errors are diagnosable from the program's own logs: a non-429/403 error was logged as a bare status, so the HTTP 422 loop could not be diagnosed. The endpoint, status and a bounded response-body snippet are now recorded.
+- Watcher failures are written down: a coordinator failure was swallowed silently, and a stalled cycle left no record of where it stopped. Both are now recorded.
+- Database indexes added: the aggregate queries the audit/monitor run had no indexes; the ensure-schema paths now create them on existing databases too.
+- This version also folds in the two audit fixes from the unshipped v2.4.6 line — most importantly Polymarket discovery now pages through Gamma's keyset endpoint (plain offset paging is rejected past a window with HTTP 422, which had deadlocked discovery on the Linux PC): the cursor persists across checks, and a validation error on a resumed page resets the position and refetches the top page in the same check. There was no standalone v2.4.6 build; its fixes live inside this one (and two of them already rode in v2.4.4).
+
+New in v2.4.5:
+- The architecture picker's takes now reach the lanes: the lane execution step that was never built now exists — each recorded take is handed to its platform lane's own execution path and re-judged on the current book, after fees, at the analyst's worker-set bar. Every outcome is recorded: executed, refused with the lane's reason, or closed — never silently dropped. The picker's old hard-coded 1% gross bar is gone.
 
 New in v2.4.4:
-- The core job, measured honestly: every dataset on hand was mined for setups with a genuine out-of-sample, after-fee positive edge, split declared before fitting. No lane has a proven positive edge on the data on hand — Polymarket taker flow, maker-style entries, Kalshi's 15-minute model, and coin trend/momentum and regime entries all lose after fees on held-out data. Nothing dresses that up as an edge.
-- A third packet file (packets v3) imports over v1+v2 with cells re-measured on the real records; where cells measured prices running ahead of outcomes, chances correct down by the measured bias, and counters must prove themselves on held-out rows before they steer (the 0.10–0.20 Polymarket band's counter proved as a stand-down; the 0.00–0.05 band's did not hold and shipped no counter). Positive cells are never touched. No new Polymarket fit was issued — it did not beat the price held-out.
-- The coin regime consumer now exists: where a coin's regime fit never beat its base rate and the cell's measured forward return is negative, that headwind joins the costs a campaign must clear, recorded on the campaign. Regime packets still do not steer entries.
-- Two audit fixes from the unshipped v2.4.6 line are included (Polymarket discovery resumes its rotation instead of restarting at page one; the edge analyst records its own errors), and this build carries the v2.4.3 fixes (Polymarket pacing, Kalshi longer-judging slices) — there was no standalone v2.4.3 build.
+- The core job, measured honestly: no lane has a proven positive edge on the data on hand — every family loses after fees on held-out data, and nothing dresses that up as an edge.
+- Packets v3 imports over v1+v2 with cells re-measured on the real records; chances correct down by measured bias where prices ran ahead of outcomes, and counters must prove themselves held-out before they steer (one Polymarket band proved a stand-down; another's negative record did not hold and shipped no counter). Positive cells are never touched.
+- The coin regime consumer now exists (measured headwinds join campaign costs; regime packets still do not steer entries), and this build carries the v2.4.3 fixes — there was no standalone v2.4.3 build.
 
 Everything from v2.4.2 and earlier still stands:
 - Polymarket timing is measured, not guessed: the lane times every request it already makes, and a worker derives its call budget, pacing and page size from that record.
