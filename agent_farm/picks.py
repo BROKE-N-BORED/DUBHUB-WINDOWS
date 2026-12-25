@@ -2728,25 +2728,51 @@ class PickChain:
                 seconds_left=seconds_left, now=now)
         except Exception:
             return calibrated, None
+
+        def capped(out):
+            # The packet worker's negative evidence is a fact
+            # applied, not a hint the own-record blend may
+            # outvote (packet_learning.py): where it corrected
+            # this band's chance -- or a counter proven on
+            # held-out record stands the cell down -- the
+            # picker's number may not sit above the corrected
+            # one.  That includes the case the blend below
+            # never runs because the lane's own graded record
+            # is still empty (band n = 0): before this cap the
+            # corrected chance was discarded there and the
+            # pick went out at the uncorrected number.  One
+            # direction only, by construction: the cap can
+            # take confidence away, never add it.
+            if out is not None and band \
+                    and band.get("prob") is not None \
+                    and (band.get("packet_negative")
+                         or (band.get("packet_counter") or {})
+                         .get("kind") == "stand_down"):
+                return round(max(0.01, min(0.99, min(
+                    float(out), float(band["prob"])))), 6)
+            return out
+
         if not band or not band.get("n") or calibrated is None:
             steering = (band or {}).get("steering") or {}
             if steering.get("verdict") == "pulled" \
                     and price is not None:
-                return round(max(0.01, min(0.99, float(price))),
-                             6), band
-            return calibrated, band
+                return capped(round(max(0.01, min(0.99,
+                                            float(price))),
+                                    6)), band
+            return capped(calibrated), band
         steering = band.get("steering") or {}
         if steering.get("verdict") == "pulled" and price is not None:
-            return round(max(0.01, min(0.99, float(price))), 6), band
+            return capped(round(max(0.01, min(0.99,
+                                        float(price))), 6)), band
         n = band["n"]
         markets = band.get("markets") or n
         if band["prob"] > calibrated and markets < 100:
             # Under 100 independent markets a correction may only
             # take confidence away, never manufacture it (#409).
-            return calibrated, band
+            return capped(calibrated), band
         w = min(0.75, n / (n + 10.0))
         out = calibrated + w * (band["prob"] - calibrated)
-        return round(max(0.01, min(0.99, out)), 6), band
+        return capped(round(max(0.01, min(0.99, out)), 6)), band
 
     def _calibration(self, rule, model, price, now=None, asset="BTC",
                      timeframe=None, side="yes", seconds_left=None):

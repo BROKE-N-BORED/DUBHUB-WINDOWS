@@ -2318,6 +2318,134 @@ class PolymarketLane:
                      json.dumps(numbers, default=str)))
             self.farm.db.commit()
 
+    def execute_market(self, market_id, now=None):
+        """The lane execution step for ONE picker take
+        (architecture.py, Joshua's D1 ruling 2026-12-20): this
+        market alone, re-judged end to end on its real CLOB book
+        through the same _evaluate / _intent / _create_paper /
+        _fill_pending path poll_cycle runs for its own
+        candidates -- no shortcut around any gate, fee or bar.
+        Returns {"outcome", "reason", "pick_id"}: "executed" (a
+        paper pick was created through the normal path and its
+        fill attempted on this book), "refused" (the lane's own
+        gates said no; the reason is the lane's) or "closed"
+        (the market is gone, so there is nothing to judge)."""
+        now = self.clock() if now is None else now
+        from .control import entries_held, hold_reason
+        if self._stopped():
+            return {"outcome": "refused", "pick_id": None,
+                    "reason": "the Polymarket lane is stopped or "
+                              "switched off, so it took nothing"}
+        if entries_held(self.farm):
+            return {"outcome": "refused", "pick_id": None,
+                    "reason": hold_reason(self.farm)}
+        if not self._paper_enabled():
+            return {"outcome": "refused", "pick_id": None,
+                    "reason": "dynamic paper picks are off, so "
+                              "the Polymarket lane executed "
+                              "nothing"}
+        found = self.client.markets_by_id([market_id])
+        rows = [r for r in (parse_market(m) for m in found or [])
+                if r and r["market_id"] == str(market_id)]
+        if not rows:
+            return {"outcome": "closed", "pick_id": None,
+                    "reason": "the venue no longer returns "
+                              "market %s; it is gone, so there "
+                              "is nothing to re-judge" % market_id}
+        clean, skipped = scan_markets(rows, now)
+        row = (clean + skipped)[0]
+        # The judged market goes on the lane's saved page, as
+        # in poll_cycle: the pick's own crew reads the market's
+        # latest snapshot (open, active, clean) from there.
+        self._save_page([row], now)
+        counts = {}
+        for pick in self._paper_rows():
+            signal = self.farm.one(
+                "SELECT asset FROM polymarket_signals WHERE "
+                "id=?", (pick["external_id"],))
+            if signal:
+                counts[signal["asset"]] = \
+                    counts.get(signal["asset"], 0) + 1
+        open_limit = _max_open_per_coin(self.farm)
+        busy = {asset for asset, n in counts.items()
+                if n >= open_limit}
+        cache = {}
+        cand = self._evaluate(row, now, cache, busy)
+        if cand is None:
+            return {"outcome": "refused", "pick_id": None,
+                    "reason": "the Polymarket lane's model "
+                              "prices crypto threshold markets "
+                              "only; market %s is not one, so "
+                              "the lane cannot take it"
+                              % market_id}
+        if cand.get("verdict") != "candidate":
+            return {"outcome": "refused", "pick_id": None,
+                    "reason": cand.get("reason") or (
+                        "the Polymarket lane refused market %s "
+                        "on its current numbers" % market_id)}
+        index = 0 if cand["side"] == "yes" else 1
+        raw_book = self.client.orderbook(row["token_ids"][index])
+        book = parse_orderbook(raw_book) if raw_book else None
+        if not book:
+            return {"outcome": "refused", "pick_id": None,
+                    "reason": "no real order book came back "
+                              "for market %s, so nothing was "
+                              "taken" % market_id}
+        book_id = self._save_book(row, book, self.clock(),
+                                  index=index)
+        # This check's candidate goes on the lane's record
+        # before any intent, exactly as in poll_cycle: the
+        # pick's own crew reads the candidate verdict from
+        # there, and the tab shows the latest check's truth.
+        self._save_candidates([cand], now)
+        self._register_variant(now)
+        intent, detail = self._intent(cand, book, book_id, now)
+        if not intent:
+            return {"outcome": "refused", "pick_id": None,
+                    "reason": detail}
+        created, skipped_why = self._create_paper([intent], now)
+        if not created:
+            return {"outcome": "refused", "pick_id": None,
+                    "reason": skipped_why[0] if skipped_why else
+                    "capital allocation gave this take $0"}
+        pick_id = created[0]["pick_id"]
+        pick = self.farm.one(
+            "SELECT * FROM dynamic_picks WHERE id=?", (pick_id,))
+        fill_note = ""
+        if pick:
+            try:
+                self._fill_pending(pick, book, now, cache)
+            except Exception as e:
+                fill_note = (" Its fill attempt on that book "
+                             "failed and is recorded: %s: %s."
+                             % (type(e).__name__, e))
+                try:
+                    from .architecture import record_process_event
+                    record_process_event(
+                        self.farm, "polymarket_lane.execute_market",
+                        "error",
+                        "The Polymarket lane's fill attempt for "
+                        "pick %d (picker take on market %s) "
+                        "failed: %s: %s. The pick stands in the "
+                        "lane's record; the failure is recorded "
+                        "here, not swallowed."
+                        % (pick_id, market_id,
+                           type(e).__name__, e),
+                        platform="polymarket",
+                        market_key=str(market_id),
+                        payload={"pick_id": pick_id,
+                                 "error_type": type(e).__name__,
+                                 "error": str(e)}, now=now)
+                except Exception:
+                    pass
+        return {"outcome": "executed", "pick_id": pick_id,
+                "reason": "The Polymarket lane re-judged market "
+                          "%s on its real book and took it "
+                          "through its normal paper path: pick "
+                          "%d created and its fill attempted on "
+                          "that book.%s"
+                          % (market_id, pick_id, fill_note)}
+
     def _register_variant(self, now):
         from .control import ensure_schema as control_schema
         from .control import register_variant

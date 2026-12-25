@@ -47,6 +47,24 @@ def execution_fees():
             "taker": fee_fraction(EXECUTION_FEES, "taker"),
             "maker": fee_fraction(EXECUTION_FEES, "maker")}
 
+
+def _family_stand_down(farm, product, strategy):
+    """The campaign family's measured word on this coin
+    (family_evidence.py): the stand-down verdict when the
+    newest family evidence for the coin's exact variant is
+    proven negative, else None.  Read-only -- the evidence
+    enters the record on the history/records pass, never
+    from the opening path -- and a failure to read it is no
+    evidence, never an invented stand-down."""
+    try:
+        from . import family_evidence
+        verdict = family_evidence.family_verdict(
+            farm, product, strategy)
+    except Exception:
+        return None
+    return verdict if verdict and verdict.get("stood_down") \
+        else None
+
 SPOT_BOOK = "spot-paper"
 ARB_BOOK = "arbitrage-paper"
 COINBASE = "https://api.exchange.coinbase.com"
@@ -1163,6 +1181,17 @@ class SpotLanes:
         qualified, proof_why, _proof = paper_capital_verdict(
             self.farm, variant, "coins")
         if not qualified:
+            # A proven-negative verdict on this campaign
+            # family names its evidence: where the family's
+            # own record stands the variant down, the refusal
+            # of record is the evidence's plain words (the
+            # measured expectancy and trade count), not the
+            # gate's shorthand.
+            if _proof.get("evidence_class") == "proven_negative":
+                fam = _family_stand_down(self.farm, product,
+                                         strategy)
+                if fam:
+                    return refuse(fam["plain"])
             return refuse(proof_why)
         shape = campaign_shape(strategy, scan["atr_pct"])
         if cfg["campaign_money"] < shape["viable_minimum"]:
@@ -1252,6 +1281,18 @@ class SpotLanes:
         except Exception:
             regime = None
         extra_demand = (regime or {}).get("extra_demand_pct") or 0.0
+        # The campaign family's own measured record, consulted
+        # here at the fresh recheck (family_evidence.py): while
+        # the newest family evidence for this coin's variant is
+        # proven negative -- the Test A engine record today --
+        # the family stands down and the refusal names the
+        # evidence.  It lifts only when a newer record in the
+        # same series turns positive; no setting, toggle or
+        # timer is read here, and the lane's scans, regime
+        # readings and records keep running either way.
+        fam = _family_stand_down(self.farm, product, strategy)
+        if fam:
+            return refuse(fam["plain"])
         if spread > learned["scan_max_spread_pct"] \
                 or move - costs - extra_demand <= 0:
             return refuse(

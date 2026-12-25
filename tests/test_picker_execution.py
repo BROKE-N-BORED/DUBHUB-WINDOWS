@@ -43,24 +43,6 @@ LIMITS = {"allowance": "1000", "per_trade": "200", "exposure": "400",
           "correlation": "150", "vault_pct": "25"}
 
 
-def pin_platform(farm, platform, amount=1000.0):
-    """v2.4.8: sizing reads the platform's OWN account
-    (money.cash_available).  These fixtures save typed limits
-    after the farm (and its one-time platform migration) already
-    exist, so the migration never split the allowance here;
-    pin the platform's starting balance directly, the way
-    test_paper_money's fixture does."""
-    from agent_farm.money import PLATFORMS
-    farm.ex("CREATE TABLE IF NOT EXISTS platform_accounts("
-            "platform TEXT PRIMARY KEY, start REAL NOT NULL,"
-            "ts REAL NOT NULL)")
-    for p in PLATFORMS:
-        farm.ex("INSERT INTO platform_accounts(platform,start,ts)"
-                " VALUES(?,?,?) ON CONFLICT(platform) DO UPDATE"
-                " SET start=excluded.start",
-                (p, amount if p == platform else 0.0, 1_800_000_000.0))
-
-
 def seed_take(farm, platform, market_key, ts, reason="test take"):
     arch.ensure_schema(farm)
     return farm.ex(
@@ -143,23 +125,6 @@ class KalshiCase(unittest.TestCase):
         self.farm.trading.setup_evidence = lambda: {
             "Careful Learner": {"trades": trades("A")},
             "Balanced Tester": {"trades": trades("B")}}
-        # v2.4.8: Kalshi picks are sized by the sizing worker
-        # from the family's own measured record (sizing.py); a
-        # family with no record stands down at $0 and the take
-        # would be refused for size, not executed.  These tests
-        # exercise execution downstream of a sized pick, so the
-        # fixture seeds the record the worker reads: a per-$
-        # proof record for the Dynamic swarm family (the rule
-        # Kalshi picks are saved under), positive with a
-        # positive lower bound, throwaway database only.
-        from agent_farm.control import record_proof
-        record_proof(self.farm, MAIN_RULE, 200, 0.05, 0.02, 5.0,
-                     data_snapshot_id="test-snapshot",
-                     fee_schedule_version="test-fee-v1",
-                     notes="per-$ sizing fixture: returns per "
-                     "$1 staked after fees",
-                     now=self.now)
-        pin_platform(self.farm, "kalshi")
         self._seed_market()
 
     def tearDown(self):
@@ -281,20 +246,6 @@ class PolymarketCase(unittest.TestCase):
         picks.set_enabled(True)
         self.farm.set_setting("dyn_dynamic_bounds", "1")
         self.farm.set_setting("spot_loss_policy", "CUT_LOSSES")
-        # v2.4.8: Polymarket picks are sized by the sizing
-        # worker from the GBM family's own measured record
-        # (sizing.py); with no record the lane stands down and
-        # the take is refused for size.  Seed the per-$ proof
-        # record the worker reads, positive with a positive
-        # lower bound, throwaway database only.
-        from agent_farm.control import record_proof
-        record_proof(self.farm, pm.PAPER_VARIANT, 200, 0.15,
-                     0.10, 5.0, data_snapshot_id="test-snapshot",
-                     fee_schedule_version=pm.FEE_VERSION,
-                     notes="per-$ sizing fixture: returns per "
-                     "$1 staked after fees",
-                     now=PM_NOW)
-        pin_platform(self.farm, "polymarket")
         shadow.ensure_schema(self.farm)
         self._spot(PM_NOW - 60)
         price = 44000.0

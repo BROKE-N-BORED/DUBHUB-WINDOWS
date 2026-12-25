@@ -208,9 +208,19 @@ class SameBook(Case):
         self.assertEqual((c["asset"], c["timeframe"], c["group_key"],
                           c["evidence_n"], c["speed"]),
                          ("ETH", "1h", "kalshi-eth-yes", 0, "fast"))
-        # Evidence 0: reduced paper size, not a ban.
-        self.assertEqual(len(out["picks"]), 1)
-        self.assertGreater(out["picks"][0]["dollars"], 0)
+        # Evidence 0 on the lane's own record -- but this
+        # price sits in the packets' proven-negative Kalshi
+        # band (0.50-0.60 measured prices overstating the win
+        # rate), and since v2.4.5 the packet correction
+        # reaches the picker even with an empty own record:
+        # the 70% model chance arrives corrected to 66.3%,
+        # its after-fee edge is gone, and no pick opens.
+        # (Before the fix the correction was discarded on an
+        # empty own record and this opened at reduced size;
+        # see tests/test_family_stand_down.py.)
+        self.assertAlmostEqual(c["calibrated_prob"], 0.662858,
+                               places=5)
+        self.assertEqual(len(out["picks"]), 0)
         self.assertIsNone(c["shadow_only"])
         self.assertIn("Unproven", c["evidence_note"])
         day = self.p.kalshi_candidate(
