@@ -1034,11 +1034,14 @@ class RecordsKeeper:
         if have:
             return
         now = time.time()
+        was = self.db.in_transaction
         for name, (value, basis) in STORAGE_PARAMS.items():
             self.db.execute(
                 "INSERT OR IGNORE INTO records_params(param,value,"
                 "basis,updated_ts) VALUES(?,?,?,?)",
                 (name, value, basis, now))
+        if not was:
+            self.db.commit()
 
     def _param(self, name):
         row = self.db.execute(
@@ -1058,12 +1061,23 @@ class RecordsKeeper:
         return int(self._param_float(name))
 
     def _set_param(self, name, value, basis, now):
+        # A self-contained write: it commits its own transaction
+        # and joins a caller's when one is open (the house
+        # pattern).  Before v2.4.18 it left its transaction
+        # dangling and relied on some later helper committing
+        # it -- in practice Farm.ex's old unconditional commit,
+        # the very hazard this version removes -- and a dangling
+        # write transaction then broke the explicit
+        # BEGIN IMMEDIATE blocks downstream of it.
+        was = self.db.in_transaction
         self.db.execute(
             "INSERT INTO records_params(param,value,basis,updated_ts) "
             "VALUES(?,?,?,?) ON CONFLICT(param) DO UPDATE SET "
             "value=excluded.value,basis=excluded.basis,"
             "updated_ts=excluded.updated_ts",
             (name, str(value), basis, now))
+        if not was:
+            self.db.commit()
 
     def _event(self, process, decision, reason, payload=None, now=None):
         """A process_events row, the sweep's traceability record.
@@ -2980,12 +2994,15 @@ class RecordsKeeper:
                 continue
             d = _day_start(float(r["ts"]))
             days[d] = days.get(d, 0) + 1
+        was = self.db.in_transaction
         for d, n in days.items():
             self.db.execute(
                 "INSERT INTO records_rollup_counts(table_name,"
                 "day_start,rows) VALUES(?,?,?) ON CONFLICT(table_name,"
                 "day_start) DO UPDATE SET rows=rows+excluded.rows",
                 (table, d, n))
+        if days and not was:
+            self.db.commit()
 
     def _note_horizon(self, table, cutoff, now):
         row = self.db.execute(
@@ -3067,9 +3084,12 @@ class RecordsKeeper:
                 if r.get("ts") is not None}
         if not seen:
             return
+        was = self.db.in_transaction
         self.db.executemany(
             "INSERT OR IGNORE INTO records_archive_ts(table_name,"
             "ts) VALUES(?,?)", [(table, t) for t in sorted(seen)])
+        if not was:
+            self.db.commit()
         key = "archived_max_ts:" + table
         row = self.db.execute(
             "SELECT value FROM records_params WHERE param=?",

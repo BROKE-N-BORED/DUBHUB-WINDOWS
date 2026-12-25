@@ -44,7 +44,7 @@ from .swarm import Swarm
 from .trading import TradingHive
 
 APP_NAME = "DUBHUB"
-VERSION = "2.4.17"
+VERSION = "2.4.18"
 
 TEMPLATE_EXTS = {".als", ".alp", ".adg", ".adv", ".alc", ".wav", ".aif",
                  ".aiff", ".mp3", ".flac", ".mid", ".midi", ".fxp", ".zip",
@@ -1109,13 +1109,27 @@ class Farm:
     DB_LOCK_RETRY_SECONDS = 60.0
 
     def ex(self, sql, args=()):
+        """One write.  It commits only a transaction it owns:
+        when a caller has a unit of work open (its own BEGIN),
+        the statement joins that unit and the caller commits
+        or rolls back the whole of it.  Before v2.4.18 this
+        committed unconditionally, so the first ex() inside a
+        caller's batch (the pick-judging slice in picks.py
+        runs under BEGIN IMMEDIATE precisely to be atomic)
+        committed the batch early and a later rollback
+        silently rolled back nothing -- the audit's
+        money-state hazard (gap #5).  The locked-retry below
+        only ever applied to an owned transaction for the
+        same reason: rolling back to retry is only safe when
+        the transaction is this call's own."""
         with self.lock:
             own = not self.db.in_transaction
             deadline = time.monotonic() + self.DB_LOCK_RETRY_SECONDS
             while True:
                 try:
                     cur = self.db.execute(sql, args)
-                    self.db.commit()
+                    if own:
+                        self.db.commit()
                     return cur.lastrowid
                 except sqlite3.OperationalError as e:
                     if not own or "locked" not in str(e).lower() \
@@ -1131,6 +1145,32 @@ class Farm:
                     if left <= 0:
                         raise
                     time.sleep(min(0.25, left))
+
+    @contextlib.contextmanager
+    def transaction(self, immediate=False):
+        """An explicit unit of work: every write inside the
+        block lands together at one commit, or none of them
+        land.  This is the scope a caller opens when a batch
+        must be atomic -- Farm.ex joins it instead of
+        committing statement by statement (v2.4.18).  A scope
+        opened inside a caller's transaction joins that unit:
+        the outermost owner is the one who commits or rolls
+        back, so nesting never splits a batch.  ``immediate``
+        takes the writer lock up front (BEGIN IMMEDIATE), the
+        shape the pick batch and the records keeper already
+        open by hand."""
+        with self.lock:
+            if self.db.in_transaction:
+                yield self
+                return
+            self.db.execute(
+                "BEGIN IMMEDIATE" if immediate else "BEGIN")
+            try:
+                yield self
+            except BaseException:
+                self.db.rollback()
+                raise
+            self.db.commit()
 
     def get_setting(self, key, default=""):
         r = self.one("SELECT value FROM settings WHERE key=?", (key,))

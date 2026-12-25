@@ -793,7 +793,17 @@ def execute_picker_takes(farm, now=None, polymarket_lane=None):
     that has not been executed yet. Fired by the coordinator
     cycle right after the picker teams decide (see
     coordinator_cycle); it is a worker on that trigger, not a
-    timer of its own. Returns counts and per-take details."""
+    timer of its own. Returns counts and per-take details.
+
+    Each take is claimed on the record BEFORE its lane sees
+    it (v2.4.18): the picker_executions row is inserted with
+    outcome "executing" first -- decision_id is the primary
+    key, so the claim is the duplicate guard -- the lane runs,
+    and its outcome then replaces the claim. Before this
+    version the row was written after the trade it recorded,
+    so a concurrent pass could execute the same take twice
+    and a crash in between left a trade whose take still
+    looked unexecuted."""
     now = time.time() if now is None else now
     ensure_schema(farm)
     if _execution_stopped(farm):
@@ -810,14 +820,74 @@ def execute_picker_takes(farm, now=None, polymarket_lane=None):
         return {"stopped": True, "executed": 0, "refused": 0,
                 "closed": 0, "details": []}
     takes = farm.q(
-        "SELECT d.* FROM picker_decisions d LEFT JOIN "
-        "picker_executions e ON e.decision_id=d.id WHERE "
-        "d.decision='take' AND e.decision_id IS NULL ORDER BY "
-        "d.ts, d.id")
+        "SELECT d.*, e.outcome AS claim_outcome FROM "
+        "picker_decisions d LEFT JOIN picker_executions e ON "
+        "e.decision_id=d.id WHERE d.decision='take' AND "
+        "(e.decision_id IS NULL OR e.outcome='executing') "
+        "ORDER BY d.ts, d.id")
     counts = {"executed": 0, "refused": 0, "closed": 0}
     details = []
     for take in takes:
         age = now - (take.get("ts") or 0)
+        if take.get("claim_outcome") == "executing":
+            # A claim with no outcome: an earlier pass claimed
+            # this take and the process stopped before the
+            # lane answered (v2.4.18 -- before this version the
+            # execution row was written only after the trade,
+            # so this state could not exist; now the claim IS
+            # the record, and an unfinished one is visible).
+            if age <= FRESH_SECONDS:
+                # Still inside the freshness window: the pass
+                # that claimed it may still be running (the
+                # watcher and the window both call this cycle).
+                # Leave the claim exactly as it stands.
+                continue
+            # Past freshness the claim can never complete, and
+            # whether its lane traded is not knowable from the
+            # claim -- the pick records are the truth for that.
+            # Close it as interrupted and never hand the take
+            # to a lane again: a second hand-off is exactly how
+            # one take becomes two trades.
+            outcome, reason, pick_id = (
+                "closed",
+                "This take's execution claim never finished: "
+                "the process stopped after claiming it and "
+                "before the lane's outcome was recorded, so "
+                "whether the lane traded is not known from "
+                "this record -- the pick records are the truth "
+                "for that. The take is closed as interrupted "
+                "and is never handed to a lane again, because "
+                "handing it over twice is how a take becomes "
+                "two trades.", None)
+            farm.ex(
+                "UPDATE picker_executions SET ts=?, outcome=?, "
+                "reason=?, pick_id=? WHERE decision_id=?",
+                (now, outcome, reason, pick_id, take["id"]))
+            counts[outcome] = counts.get(outcome, 0) + 1
+            details.append({"decision_id": take["id"],
+                            "platform": take.get("platform"),
+                            "market_key": take.get("market_key"),
+                            "outcome": outcome, "reason": reason,
+                            "pick_id": pick_id})
+            continue
+        # Claim the take BEFORE any lane sees it (v2.4.18):
+        # decision_id is the table's primary key, so the
+        # claim insert itself is the guard -- a concurrent
+        # pass that loses the race gets the key conflict and
+        # skips, and a crash after this point leaves the claim
+        # on the record instead of a trade nobody recorded.
+        try:
+            farm.ex(
+                "INSERT INTO picker_executions(decision_id, "
+                "ts, outcome, reason, pick_id, platform, "
+                "market_key) VALUES(?,?,?,?,?,?,?)",
+                (take["id"], now, "executing",
+                 "Execution claimed: the lane is being handed "
+                 "this take now; the lane's outcome replaces "
+                 "this record when it answers.", None,
+                 take.get("platform"), take.get("market_key")))
+        except sqlite3.IntegrityError:
+            continue
         if age > FRESH_SECONDS:
             outcome, reason, pick_id = (
                 "closed",
@@ -870,11 +940,9 @@ def execute_picker_takes(farm, now=None, polymarket_lane=None):
                 except Exception:
                     pass
         farm.ex(
-            "INSERT INTO picker_executions(decision_id, ts, "
-            "outcome, reason, pick_id, platform, market_key) "
-            "VALUES(?,?,?,?,?,?,?)",
-            (take["id"], now, outcome, reason, pick_id,
-             take.get("platform"), take.get("market_key")))
+            "UPDATE picker_executions SET ts=?, outcome=?, "
+            "reason=?, pick_id=? WHERE decision_id=?",
+            (now, outcome, reason, pick_id, take["id"]))
         counts[outcome] = counts.get(outcome, 0) + 1
         details.append({"decision_id": take["id"],
                         "platform": take.get("platform"),

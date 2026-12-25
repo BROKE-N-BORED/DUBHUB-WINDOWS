@@ -1,4 +1,4 @@
-DUBHUB for Windows v2.4.17
+DUBHUB for Windows v2.4.18
 
 One coordinator with a hive under it, on your own Windows computer. It checks Kalshi, coins, Polymarket and price gaps by itself, tests trades with fake money, records and grades everything, and does real file work you give it.
 
@@ -6,13 +6,17 @@ Paper by default. Real-money mode is built in and stays off until it is delibera
 
 ## Install
 
-Download DUBHUB-Setup-v2.4.17.exe and double-click it. No terminal. It installs the program, its icon, and the background watcher setup (the watcher starts turned off — the Settings switch turns it on). Then open DUBHUB from the Start menu or the desktop shortcut. Because this is a new version, your current book is archived whole on first run and a fresh $20 paper book begins (see v2.4.17 below).
+Download DUBHUB-Setup-v2.4.18.exe and double-click it. No terminal. It installs the program, its icon, and the background watcher setup (the watcher starts turned off — the Settings switch turns it on). Then open DUBHUB from the Start menu or the desktop shortcut. Because this is a new version, your current book is archived whole on first run and a fresh $20 paper book begins (see v2.4.17 below).
 
-Installer SHA-256: 5ccadec0e50d9bc21ebf983a256b2a377c080cf2e5849f6a11a7bf13ade7f2a3
+Installer SHA-256: 9b0031f4902fd2875c92fc977698292a2c89024261d7838973c1654423d6fb55
 
 ## What's in this version
 
-New in v2.4.17 (the exact same program as the Linux edition) — a fresh start is now $20, not $1,000:
+New in v2.4.18 (the exact same program as the Linux edition) — a proven family can now be stood down by its own live record, and two money hazards are closed:
+- Since v2.4.12 a family with a positive proof record could trade at proof size while it rebuilt a live record. What was missing: if that family's own settled live record then turned decisively negative — at least as many settled trades as the proof measured, measured at least as precisely, and losing — the proof went on governing anyway, because nothing ever compared the two records. Now the live record can overrule the proof on exactly those terms, using only the sizing estimator's own statistics — no new counts, bars or thresholds — and the family stands down at $0, with the record saying in plain words that the live record overruled the proof and why. A few noisy losses cannot do it: a thin record's estimate is too imprecise to outweigh a proof. A newer proof is compared the same way, and a live record that turns positive governs as before — nothing latches.
+- Two money-state hazards are fixed, both about the program's own bookkeeping rather than any strategy. (1) The farm's write helper committed batches it did not own: code that had opened one unit of work — a whole pick-judging slice, meant to land together or not at all — could have its batch committed early by the first write inside it, so a later rollback rolled back nothing. The helper now commits only a transaction it owns, there is a explicit unit-of-work scope for callers, and the records keeper's own write helpers follow the same rule. (2) A picker's take was traded first and recorded as executed afterwards, so in the gap the same take still looked unexecuted — a second pass could trade it again, and a crash in the gap left a trade whose take would execute again next pass. Takes are now claimed before trading (the claim itself is the duplicate guard), the lane's outcome is written onto the claim, and a claim left unfinished is closed as interrupted and never re-executed. No strategy, sizing rule or trading decision changed.
+
+New in v2.4.17 — a fresh start is now $20, not $1,000:
 - The fresh start amount is the bankroll a new book is born with, and it now lives in exactly one place in the program. Every birth of a book begins from that one $20 amount: a first install, the Settings "Start fresh" hard reset, and the automatic fresh start when the version changes. The first-run screen's lead offer and the Settings Start-fresh card name the same $20, because they read the same single amount instead of carrying their own copies — so the births cannot disagree.
 - Nothing else about how the program trades changed: the archive-before-wipe proof, the version stamp, the set-aside at 75%, and every sizing, governor and learning rule are exactly as v2.4.16 left them. Trade sizes still come from each family's own record against its platform's own cash, so on a $20 book the sizes are simply smaller — no new limit was added anywhere.
 

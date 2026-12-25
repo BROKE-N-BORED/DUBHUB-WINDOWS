@@ -30,8 +30,31 @@ and nothing else:
   whose live record went negative is not sealed at $0
   forever by the very stand-down that record earned.  The
   live record governs again the moment its own bound turns
-  positive.  Which record governs is a pure function of the
-  two records' current numbers -- no latch, no state, no
+  positive.  Since v2.4.18 the hand-off runs the other way
+  too: when the live record's bound is at or below zero but
+  the live record judges the family at least as strongly
+  as the proof it would fall back to -- at least as many
+  settled samples as the proof's out-of-sample count, and
+  an interval half-width (mean minus bound, the estimator's
+  own precision measure) no wider than the proof record's
+  -- the live record governs and the family stands down on
+  its own record.  A proof is a snapshot of old evidence;
+  once the family's own forward record outweighs it and
+  finds against it, the snapshot no longer speaks for it.
+  Both comparisons are between the two records' own
+  numbers; no count, bar or threshold is added.  The
+  sample-size comparison is there because the width alone
+  collapses for a coincident sample: two identical returns
+  have zero spread and a zero-width interval at any size,
+  so width by itself cannot tell two lucky points from a
+  hundred measured ones -- the records' own counts can.
+  A thin live record fails both comparisons by the
+  estimator's own arithmetic (the t value at one degree of
+  freedom is 6.31), so a pick or two of noise can never
+  disarm a proof, and a decisive live record needs no
+  one's permission to be decisive.
+  Which record governs is a pure function of the two
+  records' current numbers -- no latch, no state, no
   timer -- and at the crossing the live-governed size tends
   to $0 along with the bound itself, so the hand-off cannot
   flap between two real sizes.  Per-$ proof records are
@@ -230,11 +253,21 @@ def family_record(farm, lane, family, now=None):
     spread into the bound), so the family can place
     proof-sized trades and rebuild a live record; the live
     record takes over again the moment its own bound turns
-    positive.  Governance is a pure function of the two
-    records' current numbers (the audit dict says which
-    governed under "source", and carries the live record's
-    own numbers under "live" either way) -- there is no
-    latch or state to flap, and at the crossing the
+    positive.  One exception, since v2.4.18: a live record
+    whose bound is at or below zero still governs -- and
+    stands the family down -- when it judges the family at
+    least as strongly as the proof does: at least as many
+    settled samples as the proof's out-of-sample count, and
+    an interval half-width (mean minus bound, the
+    estimator's own precision measure) no wider than the
+    proof record's.  The audit dict carries both half-widths
+    ("live_half_width" / "proof_half_width", None when a
+    side has no interval) and flags that case
+    "live_overruled_proof".  Governance is a pure function
+    of the two records' current numbers (the audit dict says
+    which governed under "source", and carries the live
+    record's own numbers under "live" either way) -- there
+    is no latch or state to flap, and at the crossing the
     live-governed size tends to $0 along with the bound
     itself.  When neither record earns a size, the top-level
     numbers mirror the live record if there is one, else the
@@ -298,6 +331,24 @@ def family_record(farm, lane, family, now=None):
     live_bound = live["mu_adj"] if live else None
     proof_bound = proof["expectancy_lower_bound"] \
         if proof else None
+    # Each record's interval half-width: how far its bound
+    # sits below its mean.  The estimator put it there, so it
+    # is the estimator's own statement of how precise that
+    # record's estimate is -- the only precision measure the
+    # v2.4.18 stand-down comparison is allowed to use.
+    live_half_width = None
+    if live is not None and live["mu_adj"] is not None:
+        live_half_width = round(live["mean"] - live["mu_adj"],
+                                6)
+    proof_half_width = None
+    if proof is not None \
+            and proof["expectancy_after_costs"] is not None \
+            and proof_bound is not None:
+        proof_half_width = round(
+            proof["expectancy_after_costs"] - proof_bound, 6)
+    rec.update({"live_half_width": live_half_width,
+                "proof_half_width": proof_half_width,
+                "live_overruled_proof": False})
     if live_bound is not None and live_bound > 0:
         rec.update({"n": live["n"], "wins": live["wins"],
                     "win_rate": live["win_rate"],
@@ -305,6 +356,52 @@ def family_record(farm, lane, family, now=None):
                     "mu_adj": live["mu_adj"]})
         rec["source"] = "live"
         rec["plain"] = live_plain
+        return rec
+    if live_bound is not None and live_bound <= 0 \
+            and proof is not None and proof_bound is not None \
+            and proof_bound > 0 \
+            and live_half_width is not None \
+            and proof_half_width is not None \
+            and live_half_width <= proof_half_width \
+            and live_n >= proof["oos_trades"]:
+        # v2.4.18: the live record outweighs the proof --
+        # at least as many samples, an interval at least as
+        # narrow -- and finds against the family.  The proof
+        # is a snapshot of old evidence; the family's own
+        # forward record has now judged the same question
+        # with at least the proof's own weight of evidence
+        # and answered no, so the snapshot no longer
+        # governs.  (The count comparison rides along
+        # because the width alone collapses to zero for a
+        # coincident sample of any size; the records' own
+        # counts are what separate two lucky points from a
+        # hundred measured ones.)  The family stands down
+        # on its live record, and only evidence can arm it
+        # again: a fresh proof record strong enough to
+        # govern, or the live record's own bound turning
+        # positive.
+        rec.update({"n": live["n"], "wins": live["wins"],
+                    "win_rate": live["win_rate"],
+                    "mean": live["mean"], "std": live["std"],
+                    "mu_adj": live["mu_adj"],
+                    "live_overruled_proof": True})
+        rec["source"] = "live"
+        rec["plain"] = (
+            "%s on %s stands down on its own settled record: "
+            "%d settled picks, %s a dollar after fees on "
+            "average, lower bound %s a dollar. Its record now "
+            "outweighs its per-$ proof record -- %d settled "
+            "picks against the proof's %d out-of-sample "
+            "trades, and an interval %s a dollar wide against "
+            "the proof's %s -- so the proof record (lower "
+            "bound %s a dollar) no longer governs. Only a "
+            "fresh proof record or the live record's own "
+            "lower bound turning positive can arm this "
+            "family again."
+            % (family, lane, live_n, _usd(live["mean"]),
+               _usd(live_bound), live_n, proof["oos_trades"],
+               _usd(live_half_width), _usd(proof_half_width),
+               _usd(proof_bound)))
         return rec
     if proof is not None and proof_bound is not None \
             and proof_bound > 0:
@@ -432,6 +529,9 @@ def size_for(farm, *, lane, family, prob, price, fee_per_unit,
                 % (family, lane, rec["plain"]))
         return out
     if mu_adj <= 0:
+        if rec.get("live_overruled_proof"):
+            out["reason"] = rec["plain"]
+            return out
         if rec["live_n"]:
             reason = (
                 "%s on %s stands down on its measured record: "
